@@ -18,6 +18,10 @@ std::string fmt_latency_us(int64_t us);
 // "8G" -> 8192, "512M" -> 512, "64K" -> 0->rejected, "1024" -> 1024 (MB). -1 on error.
 int parse_mem_mb(const std::string& s);
 
+// Parses "host:port", "[ipv6]:port", "ipv6", "host", or ":port".
+// Only modifies host/port components that are present in s.
+bool parse_host_port(const std::string& s, std::string& host, int& port);
+
 // True if s contains bytes reserved by the wire protocol.
 bool has_reserved_chars(const std::string& s);
 

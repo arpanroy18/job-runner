@@ -1,7 +1,10 @@
 #include "util.hpp"
 
-#include <cstdio>
+#include <cctype>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
 #include <unistd.h>
 
 namespace jr {
@@ -59,6 +62,45 @@ int parse_mem_mb(const std::string& s) {
     }
     if (v <= 0 || v > (1 << 20)) return -1; // at least 1 MB, at most 1 TB
     return (int)v;
+}
+
+bool parse_host_port(const std::string& s, std::string& host, int& port) {
+    if (s.empty()) return false;
+    // Bracketed IPv6: "[fd7a:115c:a1e0::1]:7890" or "[::1]"
+    if (s[0] == '[') {
+        size_t close = s.find(']');
+        if (close == std::string::npos) return false;
+        if (close > 1) host = s.substr(1, close - 1);
+        if (close + 1 < s.size()) {
+            if (s[close + 1] != ':') return false;
+            char* end = nullptr;
+            long p = strtol(s.c_str() + close + 2, &end, 10);
+            if (!end || *end != 0 || p <= 0 || p > 65535) return false;
+            port = (int)p;
+        }
+        return true;
+    }
+    size_t first_colon = s.find(':');
+    size_t last_colon = s.rfind(':');
+    if (first_colon == std::string::npos) {
+        host = s;
+        return true;
+    }
+    // Multiple colons without brackets => bare IPv6 address (no port)
+    if (first_colon != last_colon) {
+        host = s;
+        return true;
+    }
+    // Single colon: "host:port" or ":port"
+    if (first_colon > 0) host = s.substr(0, first_colon);
+    std::string pstr = s.substr(first_colon + 1);
+    if (!pstr.empty()) {
+        char* end = nullptr;
+        long p = strtol(pstr.c_str(), &end, 10);
+        if (!end || *end != 0 || p <= 0 || p > 65535) return false;
+        port = (int)p;
+    }
+    return true;
 }
 
 bool has_reserved_chars(const std::string& s) {
