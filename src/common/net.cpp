@@ -1,18 +1,49 @@
 #include "net.hpp"
 
-#include <cstring>
-#include <vector>
-#include <unistd.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <netdb.h>
 #include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <unistd.h>
+#include <vector>
+
+#include "util.hpp"
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 namespace jr {
 
 static constexpr uint32_t kMaxFrame = 64 << 20;
+
+static void tune_socket(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#if defined(SO_NOSIGPIPE)
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    // Prompt detection of dropped Tailscale tunnels / sleeping peers.
+#if defined(TCP_KEEPIDLE)
+    int idle = 15, intvl = 5, cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#elif defined(TCP_KEEPALIVE)
+    int idle = 15, intvl = 5, cnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#endif
+}
+
 
 Conn::~Conn() { close(); }
 
@@ -119,6 +150,7 @@ Conn tcp_accept(int listen_fd) {
     socklen_t slen = sizeof(ss);
     int fd = ::accept(listen_fd, (sockaddr*)&ss, &slen);
     if (fd < 0) return Conn{};
+    tune_socket(fd);
     char host[INET6_ADDRSTRLEN] = "?";
     uint16_t port = 0;
     if (ss.ss_family == AF_INET6) {
@@ -133,32 +165,87 @@ Conn tcp_accept(int listen_fd) {
     return Conn(fd, std::string(host) + ":" + std::to_string(port));
 }
 
+static bool connect_with_timeout(int fd, const sockaddr* addr, socklen_t len, int timeout_ms) {
+    if (timeout_ms <= 0)
+        return ::connect(fd, addr, len) == 0;
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        return ::connect(fd, addr, len) == 0;
+
+    int rc = ::connect(fd, addr, len);
+    if (rc == 0) {
+        ::fcntl(fd, F_SETFL, flags);
+        return true;
+    }
+    if (errno != EINPROGRESS) {
+        ::fcntl(fd, F_SETFL, flags);
+        return false;
+    }
+
+    int64_t deadline = now_ms() + timeout_ms;
+    for (;;) {
+        int remain = (int)(deadline - now_ms());
+        if (remain <= 0) {
+            errno = ETIMEDOUT;
+            ::fcntl(fd, F_SETFL, flags);
+            return false;
+        }
+        pollfd pfd{fd, POLLOUT, 0};
+        int pr = ::poll(&pfd, 1, remain);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            ::fcntl(fd, F_SETFL, flags);
+            return false;
+        }
+        if (pr == 0) {
+            errno = ETIMEDOUT;
+            ::fcntl(fd, F_SETFL, flags);
+            return false;
+        }
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0 || err != 0) {
+            if (err != 0) errno = err;
+            ::fcntl(fd, F_SETFL, flags);
+            return false;
+        }
+        ::fcntl(fd, F_SETFL, flags);
+        return true;
+    }
+}
+
 Conn tcp_connect(const std::string& host, int port, int timeout_ms) {
+    std::string h = host;
+    if (h.size() >= 2 && h.front() == '[' && h.back() == ']')
+        h = h.substr(1, h.size() - 2);
+
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* res = nullptr;
-    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0)
+    if (getaddrinfo(h.c_str(), std::to_string(port).c_str(), &hints, &res) != 0)
         return Conn{};
 
     int fd = -1;
+    int64_t deadline = timeout_ms > 0 ? now_ms() + timeout_ms : 0;
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+        int remain = timeout_ms;
+        if (deadline > 0) {
+            remain = (int)(deadline - now_ms());
+            if (remain <= 0) break;
+        }
         fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
-        if (timeout_ms > 0) {
-            timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        if (connect_with_timeout(fd, ai->ai_addr, ai->ai_addrlen, remain)) {
+            tune_socket(fd);
+            break;
         }
-        if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
         ::close(fd);
         fd = -1;
     }
     freeaddrinfo(res);
     if (fd < 0) return Conn{};
-    // blocking I/O after connect
-    timeval tv{};
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)); // clear send timeout
-    return Conn(fd, host + ":" + std::to_string(port));
+    return Conn(fd, h + ":" + std::to_string(port));
 }
 
 } // namespace jr
