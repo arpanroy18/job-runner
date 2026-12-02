@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "tailscale.hpp"
 #include "util.hpp"
 
 #ifndef MSG_NOSIGNAL
@@ -45,6 +46,12 @@ static void tune_socket(int fd) {
 }
 
 
+std::string format_peer(const std::string& ip, uint16_t port) {
+    if (ip.find(':') != std::string::npos)
+        return "[" + ip + "]:" + std::to_string(port);
+    return ip + ":" + std::to_string(port);
+}
+
 Conn::~Conn() { close(); }
 
 Conn::Conn(Conn&& o) noexcept : fd(o.fd), peer(std::move(o.peer)) { o.fd = -1; }
@@ -64,6 +71,28 @@ void Conn::close() {
         ::close(fd);
         fd = -1;
     }
+}
+
+void Conn::set_timeouts(int recv_ms, int send_ms) const {
+    if (fd < 0) return;
+    timeval rtv{recv_ms / 1000, (recv_ms % 1000) * 1000};
+    timeval stv{send_ms / 1000, (send_ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+}
+
+void Conn::set_nodelay(bool on) const {
+    if (fd < 0) return;
+    int v = on ? 1 : 0;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &v, sizeof(v));
+}
+
+std::string Conn::peer_ip() const {
+    if (peer.empty()) return {};
+    std::string host;
+    int port = 0;
+    if (!parse_host_port(peer, host, port)) return peer;
+    return tailscale::strip_ipv4_mapped(host);
 }
 
 static bool write_all(int fd, const void* buf, size_t n) {
@@ -162,7 +191,8 @@ Conn tcp_accept(int listen_fd) {
         inet_ntop(AF_INET, &a->sin_addr, host, sizeof(host));
         port = ntohs(a->sin_port);
     }
-    return Conn(fd, std::string(host) + ":" + std::to_string(port));
+    std::string ip = tailscale::strip_ipv4_mapped(host);
+    return Conn(fd, format_peer(ip, port));
 }
 
 static bool connect_with_timeout(int fd, const sockaddr* addr, socklen_t len, int timeout_ms) {
@@ -245,7 +275,7 @@ Conn tcp_connect(const std::string& host, int port, int timeout_ms) {
     }
     freeaddrinfo(res);
     if (fd < 0) return Conn{};
-    return Conn(fd, h + ":" + std::to_string(port));
+    return Conn(fd, format_peer(h, (uint16_t)port));
 }
 
 } // namespace jr

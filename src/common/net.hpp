@@ -11,7 +11,7 @@ namespace jr {
 
 struct Conn {
     int fd = -1;
-    std::string peer; // "ip:port" for diagnostics
+    std::string peer; // "ip:port" or "[ipv6]:port" for diagnostics
 
     Conn() = default;
     explicit Conn(int fd, std::string peer = {}) : fd(fd), peer(std::move(peer)) {}
@@ -22,8 +22,14 @@ struct Conn {
     Conn& operator=(const Conn&) = delete;
 
     bool send_msg(uint8_t type, const std::string& payload) const;
-    // Blocks until a full frame arrives. Returns false on EOF/error.
+    // Blocks until a full frame arrives. Returns false on EOF/error/timeout.
     bool recv_msg(uint8_t& type, std::string& payload) const;
+    // Sets SO_RCVTIMEO / SO_SNDTIMEO (0 clears timeout).
+    void set_timeouts(int recv_ms, int send_ms) const;
+    // Enables/disables TCP_NODELAY (low-latency probing).
+    void set_nodelay(bool on) const;
+    // Returns peer IP stripped of port and IPv4-mapped IPv6 prefix.
+    std::string peer_ip() const;
     void close();
     explicit operator bool() const { return fd >= 0; }
 };
@@ -31,5 +37,8 @@ struct Conn {
 int tcp_listen(int port);                    // -1 on failure
 Conn tcp_accept(int listen_fd);              // fd < 0 on failure
 Conn tcp_connect(const std::string& host, int port, int timeout_ms = 3000);
+
+// Formats a sockaddr IP + port (brackets IPv6).
+std::string format_peer(const std::string& ip, uint16_t port);
 
 } // namespace jr
