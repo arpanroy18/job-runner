@@ -7,6 +7,12 @@
 #include <ctime>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
+#endif
+
 namespace jr {
 
 int64_t now_ms() {
@@ -105,6 +111,35 @@ bool parse_host_port(const std::string& s, std::string& host, int& port) {
 
 bool has_reserved_chars(const std::string& s) {
     return s.find('\x1f') != std::string::npos || s.find('\x1e') != std::string::npos;
+}
+
+bool const_time_eq(const std::string& a, const std::string& b) {
+    size_t max_len = a.size() > b.size() ? a.size() : b.size();
+    unsigned char diff = (unsigned char)(a.size() ^ b.size());
+    for (size_t i = 0; i < max_len; i++) {
+        unsigned char ca = i < a.size() ? (unsigned char)a[i] : 0;
+        unsigned char cb = i < b.size() ? (unsigned char)b[i] : 0;
+        diff |= (unsigned char)(ca ^ cb);
+    }
+    return diff == 0;
+}
+
+int system_total_mem_mb() {
+#if defined(__APPLE__)
+    uint64_t bytes = 0;
+    size_t len = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &len, nullptr, 0) == 0 && bytes > 0)
+        return (int)(bytes / (1024 * 1024));
+#elif defined(__linux__)
+    struct sysinfo si;
+    if (sysinfo(&si) == 0)
+        return (int)((uint64_t)si.totalram * si.mem_unit / (1024 * 1024));
+#endif
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGE_SIZE);
+    if (pages > 0 && psize > 0)
+        return (int)((uint64_t)pages * (uint64_t)psize / (1024 * 1024));
+    return 4096;
 }
 
 void log_line(const char* component, const std::string& msg) {

@@ -13,7 +13,6 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <sys/sysinfo.h>
 #include <sys/resource.h>
 #include <set>
 
@@ -49,12 +48,6 @@ struct Ctx {
 
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop = true; }
-
-int total_mem_mb() {
-    struct sysinfo si;
-    if (sysinfo(&si) != 0) return 4096;
-    return (int)(si.totalram * si.mem_unit / (1024 * 1024));
-}
 
 void mkdir_p(const std::string& dir) {
     for (size_t i = 1; i < dir.size(); i++)
@@ -205,7 +198,7 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
 
     std::string name = opts.name.empty() ? hostname() : opts.name;
     int cpus = opts.cpus > 0 ? opts.cpus : (int)std::thread::hardware_concurrency();
-    int mem = opts.mem_mb > 0 ? opts.mem_mb : total_mem_mb();
+    int mem = opts.mem_mb > 0 ? opts.mem_mb : system_total_mem_mb();
 
     if (!ctx.conn.send_msg((uint8_t)Msg::Register,
                            join_fields({name, std::to_string(cpus),

@@ -25,6 +25,12 @@ bool parse_host_port(const std::string& s, std::string& host, int& port);
 // True if s contains bytes reserved by the wire protocol.
 bool has_reserved_chars(const std::string& s);
 
+// Constant-time string comparison for shared-secret authentication.
+bool const_time_eq(const std::string& a, const std::string& b);
+
+// Cross-platform total system RAM in MB.
+int system_total_mem_mb();
+
 void log_line(const char* component, const std::string& msg);
 
 } // namespace jr
