@@ -472,4 +472,83 @@ std::vector<std::string> auto_labels(const TsNode& node) {
     return labels;
 }
 
+std::string discover_scheduler(int port, const std::string& tag_filter,
+                               int timeout_ms, TsNode* matched) {
+    TsStatus st = query_status(2000);
+    if (!st.available) return {};
+
+    // Prefer tagged online peers first, then remaining online peers, then self.
+    std::vector<const TsNode*> candidates;
+    for (const auto& p : st.peers) {
+        if (!p.online) continue;
+        if (!tag_filter.empty() && !has_tag(p, tag_filter)) continue;
+        candidates.push_back(&p);
+    }
+    if (tag_filter.empty() || has_tag(st.self, tag_filter))
+        candidates.push_back(&st.self);
+
+    for (const TsNode* n : candidates) {
+        std::vector<std::string> addrs;
+        if (!n->ipv4.empty()) addrs.push_back(n->ipv4);
+        if (!n->ipv6.empty()) addrs.push_back(n->ipv6);
+        if (!n->dns_name.empty()) addrs.push_back(n->dns_name);
+        for (const auto& a : addrs) {
+            Conn c = tcp_connect(a, port, timeout_ms);
+            if (c) {
+                if (matched) *matched = *n;
+                return a;
+            }
+        }
+    }
+    return {};
+}
+
+std::string format_status(const TsStatus& st, const std::vector<std::string>& local_ips) {
+    std::string out;
+    if (!st.available) {
+        out += "tailscale CLI: not available or not running\n";
+        if (!local_ips.empty()) {
+            out += "local tailscale IPs (from interfaces):";
+            for (const auto& ip : local_ips) out += " " + ip;
+            out += "\n";
+        } else {
+            out += "local tailscale IPs: none detected\n";
+        }
+        return out;
+    }
+
+    char line[384];
+    snprintf(line, sizeof(line), "tailscale: %s | tailnet: %s | self: %s (%s)\n",
+             st.backend_state.empty() ? "unknown" : st.backend_state.c_str(),
+             st.tailnet_name.empty() ? "-" : st.tailnet_name.c_str(),
+             st.self.short_name.empty() ? "-" : st.self.short_name.c_str(),
+             st.self.ipv4.empty() ? (st.self.ipv6.empty() ? "-" : st.self.ipv6.c_str())
+                                  : st.self.ipv4.c_str());
+    out += line;
+    if (!st.self.dns_name.empty())
+        out += "magicdns:  " + st.self.dns_name + "\n";
+    out += "\n";
+
+    snprintf(line, sizeof(line), "%-20s %-16s %-8s %-7s %-6s %s\n",
+             "NODE", "IP", "OS", "STATE", "RELAY", "TAGS");
+    out += line;
+    auto add_row = [&](const TsNode& n) {
+        std::string tags;
+        for (const auto& t : n.tags) { if (!tags.empty()) tags += ','; tags += t; }
+        const std::string& ip = !n.ipv4.empty() ? n.ipv4 : (!n.ipv6.empty() ? n.ipv6 : "-");
+        const char* state = n.is_self ? "self" : (n.online ? "online" : "offline");
+        snprintf(line, sizeof(line), "%-20s %-16s %-8s %-7s %-6s %s\n",
+                 n.short_name.empty() ? "-" : n.short_name.c_str(),
+                 ip.c_str(),
+                 n.os.empty() ? "-" : n.os.c_str(),
+                 state,
+                 n.relay.empty() ? "direct" : n.relay.c_str(),
+                 tags.c_str());
+        out += line;
+    };
+    add_row(st.self);
+    for (const auto& p : st.peers) add_row(p);
+    return out;
+}
+
 } // namespace jr::tailscale
