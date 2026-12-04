@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "proto.hpp"
 #include "tailscale.hpp"
 #include "util.hpp"
 
@@ -44,7 +45,6 @@ static void tune_socket(int fd) {
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
 #endif
 }
-
 
 std::string format_peer(const std::string& ip, uint16_t port) {
     if (ip.find(':') != std::string::npos)
@@ -132,7 +132,6 @@ bool Conn::send_msg(uint8_t type, const std::string& payload) const {
     return write_all(fd, head, 5) &&
            (payload.empty() || write_all(fd, payload.data(), payload.size()));
 }
-
 
 bool Conn::recv_msg(uint8_t& type, std::string& payload) const {
     if (fd < 0) return false;
@@ -345,6 +344,23 @@ Conn tcp_connect(const std::string& host, int port, int timeout_ms) {
     freeaddrinfo(res);
     if (fd < 0) return Conn{};
     return Conn(fd, format_peer(h, (uint16_t)port));
+}
+
+bool client_auth(const Conn& c, const std::string& token, std::string* err) {
+    if (token.empty()) return true;
+    if (!c.send_msg((uint8_t)Msg::Auth, token)) {
+        if (err) *err = "failed to send auth";
+        return false;
+    }
+    uint8_t rtype = 0;
+    std::string body;
+    if (!c.recv_msg(rtype, body)) {
+        if (err) *err = "auth connection closed";
+        return false;
+    }
+    if ((Msg)rtype == Msg::AuthAck) return true;
+    if (err) *err = (Msg)rtype == Msg::Error ? body : "auth rejected";
+    return false;
 }
 
 } // namespace jr

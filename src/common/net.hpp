@@ -40,8 +40,13 @@ int tcp_listen(int port); // -1 on failure
 int tcp_listen(const std::string& bind_addr, int port); // -1 on failure
 // Listen on bind_addr and requested port (0 = ephemeral); writes bound port to out_port.
 int tcp_listen_ephemeral(const std::string& bind_addr, int port, int& out_port);
-Conn tcp_accept(int listen_fd);              // fd < 0 on failure
+
+Conn tcp_accept(int listen_fd); // fd < 0 on failure
 Conn tcp_connect(const std::string& host, int port, int timeout_ms = 3000);
+
+// Optional shared-secret authentication handshake over a newly established Conn.
+// When token is empty, succeeds immediately without sending anything.
+bool client_auth(const Conn& c, const std::string& token, std::string* err = nullptr);
 
 // Formats a sockaddr IP + port (brackets IPv6).
 std::string format_peer(const std::string& ip, uint16_t port);
