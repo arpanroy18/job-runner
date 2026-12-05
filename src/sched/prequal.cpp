@@ -427,4 +427,253 @@ void PrequalClient::remove_worker(const std::string& worker_id) {
     local_errs_.erase(worker_id);
 }
 
+int PrequalClient::pick_hcl_best_idx_locked(const std::vector<const ProbeEntry*>& cands,
+                                            int theta, int max_rif, bool& used_hot) const {
+    if (cands.empty()) { used_hot = false; return -1; }
+    bool any_cold = false;
+    for (const ProbeEntry* e : cands) {
+        if (!is_hot(e->rif, theta, max_rif)) { any_cold = true; break; }
+    }
+    used_hot = !any_cold;
+
+    int best = -1;
+    for (size_t i = 0; i < cands.size(); i++) {
+        const ProbeEntry& e = *cands[i];
+        bool hot = is_hot(e.rif, theta, max_rif);
+        if (!used_hot && hot) continue; // cold exists -> ignore hot
+
+        if (best < 0) { best = (int)i; continue; }
+        const ProbeEntry& b = *cands[best];
+        int64_t el = effective_latency_us(e);
+        int64_t bl = effective_latency_us(b);
+        bool better = false;
+        if (used_hot) {
+            // All probes hot -> lowest RIF, tie-break lowest effective latency, RTT, fresher
+            if (e.rif != b.rif) better = e.rif < b.rif;
+            else if (el != bl) better = el < bl;
+            else if (e.rtt_us != b.rtt_us) better = e.rtt_us < b.rtt_us;
+            else better = e.recv_ts_ms > b.recv_ts_ms;
+        } else {
+            // Cold probes exist -> lowest effective latency, tie-break lowest RIF, RTT, fresher
+            if (el != bl) better = el < bl;
+            else if (e.rif != b.rif) better = e.rif < b.rif;
+            else if (e.rtt_us != b.rtt_us) better = e.rtt_us < b.rtt_us;
+            else better = e.recv_ts_ms > b.recv_ts_ms;
+        }
+        if (better) best = (int)i;
+    }
+    return best;
+}
+
+std::string PrequalClient::select_async(const std::vector<std::string>& eligible_ids,
+                                        int64_t now_ms_val, std::string* reason) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (eligible_ids.empty()) return {};
+
+    credit_probes_locked();
+    purge_stale_locked(now_ms_val);
+
+    if (eligible_ids.size() == 1) {
+        const std::string& only = eligible_ids[0];
+        size_t idx = find_pool_idx_locked(only);
+        if (idx < pool_.size()) {
+            pool_[idx].rif++;
+            pool_[idx].reuses++;
+            if (pool_[idx].reuses >= pool_[idx].reuse_budget) {
+                pool_.erase(pool_.begin() + (ptrdiff_t)idx);
+                removals_reuse_++;
+            }
+        }
+        apply_periodic_removals_locked(now_ms_val);
+        if (reason) *reason = "only";
+        return only;
+    }
+
+    std::unordered_set<std::string> elig_set(eligible_ids.begin(), eligible_ids.end());
+
+    // Gather eligible entries in the probe pool.
+    std::vector<size_t> all_idx, healthy_idx;
+    for (size_t i = 0; i < pool_.size(); i++) {
+        if (!elig_set.count(pool_[i].worker_id)) continue;
+        all_idx.push_back(i);
+        if (!is_sinkhole_locked(pool_[i])) healthy_idx.push_back(i);
+    }
+
+    bool avoided_sinkhole = false;
+    std::vector<size_t>* active_idx = &all_idx;
+    if (!healthy_idx.empty() && healthy_idx.size() < all_idx.size()) {
+        active_idx = &healthy_idx;
+        avoided_sinkhole = true;
+    }
+
+    // §4: invoke random fallback whenever pool occupancy drops below 2.
+    if (active_idx->size() < 2) {
+        std::vector<std::string> healthy_elig;
+        for (const auto& wid : eligible_ids)
+            if (!is_worker_sinkhole_locked(wid)) healthy_elig.push_back(wid);
+        const auto& pick_from = healthy_elig.empty() ? eligible_ids : healthy_elig;
+        if (!healthy_elig.empty() && healthy_elig.size() < eligible_ids.size())
+            avoided_sinkhole = true;
+        if (avoided_sinkhole) sinkholes_avoided_++;
+
+        std::uniform_int_distribution<size_t> d(0, pick_from.size() - 1);
+        std::string chosen = pick_from[d(rng_)];
+        size_t pidx = find_pool_idx_locked(chosen);
+        if (pidx < pool_.size()) {
+            pool_[pidx].rif++;
+            pool_[pidx].reuses++;
+            if (pool_[pidx].reuses >= pool_[pidx].reuse_budget) {
+                pool_.erase(pool_.begin() + (ptrdiff_t)pidx);
+                removals_reuse_++;
+            }
+        }
+        apply_periodic_removals_locked(now_ms_val);
+        choices_fallback_++;
+        if (reason) *reason = "fallback-random";
+        return chosen;
+    }
+
+    if (avoided_sinkhole) sinkholes_avoided_++;
+
+    std::vector<const ProbeEntry*> cands;
+    cands.reserve(active_idx->size());
+    for (size_t idx : *active_idx) cands.push_back(&pool_[idx]);
+
+    int max_rif = 0;
+    int theta = rif_threshold_locked(&max_rif);
+    bool used_hot = false;
+    int best_pos = pick_hcl_best_idx_locked(cands, theta, max_rif, used_hot);
+    if (best_pos < 0) best_pos = 0;
+
+    size_t pool_idx = (*active_idx)[(size_t)best_pos];
+    std::string chosen = pool_[pool_idx].worker_id;
+
+    // Update choice counters
+    if (used_hot) choices_hot_rif_++;
+    else choices_cold_lat_++;
+
+    // §4 overuse compensation: increment RIF locally when sending to this replica.
+    pool_[pool_idx].rif++;
+    pool_[pool_idx].reuses++;
+    if (pool_[pool_idx].reuses >= pool_[pool_idx].reuse_budget) {
+        pool_.erase(pool_.begin() + (ptrdiff_t)pool_idx);
+        removals_reuse_++;
+    }
+
+    // §4 periodic removal to prevent pool degradation (alternates worst / oldest).
+    apply_periodic_removals_locked(now_ms_val);
+
+    if (reason) *reason = used_hot ? "hot-rif" : "cold-lat";
+    return chosen;
+}
+
+std::string PrequalClient::select_sync(const std::vector<ProbeSample>& responses,
+                                       const std::vector<std::string>& eligible_ids,
+                                       int64_t now_ms_val, std::string* reason) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (eligible_ids.empty()) return {};
+    choices_sync_++;
+
+    if (eligible_ids.size() == 1) {
+        if (reason) *reason = "only";
+        return eligible_ids[0];
+    }
+
+    std::unordered_set<std::string> elig_set(eligible_ids.begin(), eligible_ids.end());
+    std::vector<ProbeEntry> temp;
+    temp.reserve(responses.size());
+    for (const auto& s : responses) {
+        push_rif_sample_locked(s.rif);
+        ProbeEntry e;
+        e.worker_id = s.worker_id;
+        e.recv_ts_ms = now_ms_val;
+        e.rif = std::max(0, s.rif);
+        e.latency_us = std::max<int64_t>(0, s.latency_us);
+        e.rtt_us = std::max<int64_t>(0, s.rtt_us);
+        e.oldest_inflight_us = std::max<int64_t>(0, s.oldest_inflight_us);
+        e.error_rate = std::clamp(s.error_rate, 0.0, 1.0);
+        e.error_samples = std::max(0, s.error_samples);
+        e.sample_count = std::max(0, s.sample_count);
+        latest_[e.worker_id] = e;
+        if (elig_set.count(e.worker_id)) temp.push_back(std::move(e));
+    }
+
+    if (temp.empty()) {
+        std::uniform_int_distribution<size_t> d(0, eligible_ids.size() - 1);
+        choices_fallback_++;
+        if (reason) *reason = "fallback-random";
+        return eligible_ids[d(rng_)];
+    }
+
+    std::vector<const ProbeEntry*> all_cands, healthy_cands;
+    for (const auto& e : temp) {
+        all_cands.push_back(&e);
+        if (!is_sinkhole_locked(e)) healthy_cands.push_back(&e);
+    }
+    const auto* cands = &all_cands;
+    if (!healthy_cands.empty() && healthy_cands.size() < all_cands.size()) {
+        cands = &healthy_cands;
+        sinkholes_avoided_++;
+    }
+
+    int max_rif = 0;
+    int theta = rif_threshold_locked(&max_rif);
+    bool used_hot = false;
+    int best_pos = pick_hcl_best_idx_locked(*cands, theta, max_rif, used_hot);
+    if (best_pos < 0) best_pos = 0;
+
+    if (used_hot) choices_hot_rif_++;
+    else choices_cold_lat_++;
+    if (reason) *reason = used_hot ? "sync-hot-rif" : "sync-cold-lat";
+    return (*cands)[(size_t)best_pos]->worker_id;
+}
+
+std::string PrequalClient::select_random(const std::vector<std::string>& eligible_ids) {
+    if (eligible_ids.empty()) return {};
+    std::lock_guard<std::mutex> lk(mu_);
+    std::uniform_int_distribution<size_t> d(0, eligible_ids.size() - 1);
+    return eligible_ids[d(rng_)];
+}
+
+std::vector<std::string> PrequalClient::sample_targets(
+    const std::vector<std::string>& live_ids, size_t k) {
+    if (live_ids.empty() || k == 0) return {};
+    std::vector<std::string> copy = live_ids;
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t want = std::min(k, copy.size());
+    // Partial Fisher-Yates shuffle for uniform sampling without replacement.
+    for (size_t i = 0; i < want; i++) {
+        std::uniform_int_distribution<size_t> d(i, copy.size() - 1);
+        std::swap(copy[i], copy[d(rng_)]);
+    }
+    copy.resize(want);
+    return copy;
+}
+
+PrequalStatsSnapshot PrequalClient::snapshot(size_t num_live_workers, int64_t /*now_ms_val*/) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    PrequalStatsSnapshot s;
+    int max_rif = 0;
+    s.theta_rif = rif_threshold_locked(&max_rif);
+    s.expected_reuse_budget = expected_reuse_budget(num_live_workers);
+    s.pool_size = pool_.size();
+    s.rif_window_len = rif_window_.size();
+    s.probes_sent = probes_sent_;
+    s.probes_ok = probes_ok_;
+    s.probes_failed = probes_failed_;
+    s.selections_cold_lat = choices_cold_lat_;
+    s.selections_hot_rif = choices_hot_rif_;
+    s.selections_fallback = choices_fallback_;
+    s.selections_sync = choices_sync_;
+    s.sinkholes_avoided = sinkholes_avoided_;
+    s.removals_overflow = removals_overflow_;
+    s.removals_reuse = removals_reuse_;
+    s.removals_timeout = removals_timeout_;
+    s.removals_oldest = removals_oldest_;
+    s.removals_worst = removals_worst_;
+    s.pool = pool_;
+    s.latest = latest_;
+    return s;
+}
+
 } // namespace jr
