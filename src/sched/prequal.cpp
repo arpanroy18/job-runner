@@ -218,4 +218,213 @@ void PrequalClient::push_rif_sample_locked(int rif) {
     while (rif_window_.size() > cfg_.rif_window_size) rif_window_.pop_front();
 }
 
+bool PrequalClient::is_worker_sinkhole_locked(const std::string& wid) const {
+    auto lit = latest_.find(wid);
+    if (lit != latest_.end()) {
+        if (lit->second.error_samples >= cfg_.error_min_samples &&
+            lit->second.error_rate >= cfg_.error_threshold)
+            return true;
+    }
+    auto eit = local_errs_.find(wid);
+    if (eit != local_errs_.end()) {
+        if ((int)eit->second.count >= cfg_.error_min_samples &&
+            eit->second.rate() >= cfg_.error_threshold)
+            return true;
+    }
+    return false;
+}
+
+bool PrequalClient::is_sinkhole_locked(const ProbeEntry& e) const {
+    if (e.error_samples >= cfg_.error_min_samples && e.error_rate >= cfg_.error_threshold)
+        return true;
+    auto eit = local_errs_.find(e.worker_id);
+    if (eit != local_errs_.end()) {
+        if ((int)eit->second.count >= cfg_.error_min_samples &&
+            eit->second.rate() >= cfg_.error_threshold)
+            return true;
+    }
+    return false;
+}
+
+size_t PrequalClient::find_pool_idx_locked(const std::string& wid) const {
+    for (size_t i = 0; i < pool_.size(); i++)
+        if (pool_[i].worker_id == wid) return i;
+    return pool_.size();
+}
+
+void PrequalClient::purge_stale_locked(int64_t now_ms_val) {
+    if (cfg_.max_probe_age_ms <= 0) return;
+    size_t out = 0;
+    for (size_t i = 0; i < pool_.size(); i++) {
+        if (now_ms_val - pool_[i].recv_ts_ms > cfg_.max_probe_age_ms) {
+            removals_timeout_++;
+            continue;
+        }
+        if (out != i) pool_[out] = std::move(pool_[i]);
+        out++;
+    }
+    pool_.resize(out);
+}
+
+void PrequalClient::purge_stale(int64_t now_ms_val) {
+    std::lock_guard<std::mutex> lk(mu_);
+    purge_stale_locked(now_ms_val);
+}
+
+void PrequalClient::remove_one_oldest_locked() {
+    if (pool_.empty()) return;
+    size_t oldest = 0;
+    for (size_t i = 1; i < pool_.size(); i++)
+        if (pool_[i].recv_ts_ms < pool_[oldest].recv_ts_ms) oldest = i;
+    pool_.erase(pool_.begin() + (ptrdiff_t)oldest);
+    removals_oldest_++;
+}
+
+void PrequalClient::remove_one_worst_locked() {
+    if (pool_.empty()) return;
+    int max_rif = 0;
+    int theta = rif_threshold_locked(&max_rif);
+
+    bool has_hot = false;
+    for (const auto& e : pool_)
+        if (is_hot(e.rif, theta, max_rif)) { has_hot = true; break; }
+
+    size_t worst = pool_.size();
+    for (size_t i = 0; i < pool_.size(); i++) {
+        const auto& e = pool_[i];
+        bool hot = is_hot(e.rif, theta, max_rif);
+        if (has_hot && !hot) continue;
+        if (worst == pool_.size()) {
+            worst = i;
+            continue;
+        }
+        const auto& w = pool_[worst];
+        int64_t el = effective_latency_us(e);
+        int64_t wl = effective_latency_us(w);
+        bool worse = false;
+        if (has_hot) {
+            // Reversed HCL (hot exists): highest RIF, tie-break highest latency, oldest
+            if (e.rif != w.rif) worse = e.rif > w.rif;
+            else if (el != wl) worse = el > wl;
+            else worse = e.recv_ts_ms < w.recv_ts_ms;
+        } else {
+            // Reversed HCL (all cold): highest latency, tie-break highest RIF, oldest
+            if (el != wl) worse = el > wl;
+            else if (e.rif != w.rif) worse = e.rif > w.rif;
+            else worse = e.recv_ts_ms < w.recv_ts_ms;
+        }
+        if (worse) worst = i;
+    }
+    if (worst < pool_.size()) {
+        pool_.erase(pool_.begin() + (ptrdiff_t)worst);
+        removals_worst_++;
+    }
+}
+
+void PrequalClient::apply_periodic_removals_locked(int64_t /*now_ms_val*/) {
+    if (cfg_.r_remove <= 0.0) return;
+    remove_credit_ += cfg_.r_remove;
+    int count = (int)std::floor(remove_credit_ + 1e-12);
+    remove_credit_ -= (double)count;
+    for (int i = 0; i < count && !pool_.empty(); i++) {
+        if (remove_next_worst_) remove_one_worst_locked();
+        else remove_one_oldest_locked();
+        remove_next_worst_ = !remove_next_worst_;
+    }
+}
+
+void PrequalClient::credit_probes_locked() {
+    if (cfg_.r_probe <= 0.0) return;
+    probe_credit_ += cfg_.r_probe;
+    int k = (int)std::floor(probe_credit_ + 1e-12);
+    probe_credit_ -= (double)k;
+    pending_probes_ += k;
+}
+
+int PrequalClient::take_pending_probes() {
+    std::lock_guard<std::mutex> lk(mu_);
+    int p = pending_probes_;
+    pending_probes_ = 0;
+    return p;
+}
+
+void PrequalClient::record_probe_sent(uint64_t count) {
+    std::lock_guard<std::mutex> lk(mu_);
+    probes_sent_ += count;
+}
+
+void PrequalClient::record_probe_failure() {
+    std::lock_guard<std::mutex> lk(mu_);
+    probes_failed_++;
+}
+
+void PrequalClient::record_probe(const ProbeSample& s, size_t num_live_workers,
+                                 int64_t now_ms_val) {
+    std::lock_guard<std::mutex> lk(mu_);
+    probes_ok_++;
+    purge_stale_locked(now_ms_val);
+    push_rif_sample_locked(s.rif);
+
+    ProbeEntry e;
+    e.worker_id = s.worker_id;
+    e.recv_ts_ms = now_ms_val;
+    e.rif = std::max(0, s.rif);
+    e.latency_us = std::max<int64_t>(0, s.latency_us);
+    e.rtt_us = std::max<int64_t>(0, s.rtt_us);
+    e.oldest_inflight_us = std::max<int64_t>(0, s.oldest_inflight_us);
+    e.error_rate = std::clamp(s.error_rate, 0.0, 1.0);
+    e.error_samples = std::max(0, s.error_samples);
+    e.sample_count = std::max(0, s.sample_count);
+    e.reuses = 0;
+    e.reuse_budget = sample_reuse_budget_locked(num_live_workers);
+
+    latest_[e.worker_id] = e;
+
+    size_t existing = find_pool_idx_locked(e.worker_id);
+    if (existing < pool_.size()) {
+        // Refresh existing entry in place so small clusters don't duplicate one worker.
+        pool_[existing] = std::move(e);
+        return;
+    }
+    if (cfg_.max_pool_size == 0) return;
+    while (pool_.size() >= cfg_.max_pool_size) {
+        size_t oldest = 0;
+        for (size_t i = 1; i < pool_.size(); i++)
+            if (pool_[i].recv_ts_ms < pool_[oldest].recv_ts_ms) oldest = i;
+        pool_.erase(pool_.begin() + (ptrdiff_t)oldest);
+        removals_overflow_++;
+    }
+    pool_.push_back(std::move(e));
+}
+
+void PrequalClient::update_heartbeat_signal(const std::string& worker_id, int rif,
+                                            int64_t latency_us, double error_rate,
+                                            int64_t now_ms_val) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& e = latest_[worker_id];
+    if (e.worker_id.empty()) {
+        e.worker_id = worker_id;
+        e.recv_ts_ms = now_ms_val;
+    }
+    e.rif = std::max(0, rif);
+    if (latency_us >= 0 && e.sample_count == 0) e.latency_us = latency_us;
+    if (error_rate >= 0.0 && e.error_samples == 0) e.error_rate = error_rate;
+}
+
+void PrequalClient::record_worker_outcome(const std::string& worker_id,
+                                          bool is_error, bool is_cancelled) {
+    if (is_cancelled) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    local_errs_[worker_id].push(is_error);
+}
+
+void PrequalClient::remove_worker(const std::string& worker_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    pool_.erase(std::remove_if(pool_.begin(), pool_.end(),
+                               [&](const ProbeEntry& e) { return e.worker_id == worker_id; }),
+                pool_.end());
+    latest_.erase(worker_id);
+    local_errs_.erase(worker_id);
+}
+
 } // namespace jr
