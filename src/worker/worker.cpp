@@ -14,11 +14,13 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
+#include <cmath>
 #include <set>
 
 #include "../common/net.hpp"
 #include "../common/proto.hpp"
 #include "../common/util.hpp"
+#include "../sched/prequal.hpp"
 
 namespace jr {
 
@@ -35,9 +37,11 @@ struct Ctx {
     std::mutex run_mu;
     std::map<std::string, pid_t> running; // task_id -> child pgid
     std::set<std::string> active;         // tasks assigned and not yet reaped
+    std::set<std::string> cancelled;      // tasks killed via Msg::Kill
     std::set<std::string> streaming;      // tasks with a live log streamer
     std::string id;
     std::string spool_dir;
+    PrequalServer prequal;
     std::atomic<bool> alive{true};
 
     bool send(uint8_t type, const std::string& payload) {
@@ -68,6 +72,22 @@ std::string read_tail(const std::string& path, size_t max) {
     if (n < 0) return {};
     out.resize(n);
     return sanitize(std::move(out));
+}
+
+std::string build_probe_resp(const PrequalServer& srv, const std::string& probe_id,
+                             int64_t echo_ts_us) {
+    ServerLoadSnapshot s = srv.snapshot(echo_ts_us, now_us());
+    int err_bp = (int)std::lround(std::clamp(s.error_rate, 0.0, 1.0) * 10000.0);
+    return join_fields({
+        probe_id,
+        std::to_string(s.rif),
+        std::to_string(s.latency_us),
+        std::to_string(err_bp),
+        std::to_string(s.sample_count),
+        std::to_string(s.oldest_inflight_us),
+        std::to_string(s.echo_ts_us),
+        std::to_string(s.error_samples),
+    });
 }
 
 // Stream a task's log to the scheduler (which relays to `jr logs -f`
@@ -139,7 +159,12 @@ void run_task(Ctx& ctx, const std::string& task_id, const std::string& cwd,
     if (logfd >= 0) ::close(logfd);
 
     if (pid < 0) {
-        ctx.send((uint8_t)Msg::TaskResult, join_fields({task_id, "127", "fork failed"}));
+        int64_t exec_us = ctx.prequal.on_task_finish(task_id, true, false, now_us());
+        {
+            std::lock_guard<std::mutex> lk(ctx.run_mu);
+            ctx.active.erase(task_id);
+        }
+        ctx.send((uint8_t)Msg::TaskResult, join_fields({task_id, "127", "fork failed", std::to_string(exec_us)}));
         return;
     }
     {
@@ -150,20 +175,24 @@ void run_task(Ctx& ctx, const std::string& task_id, const std::string& cwd,
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 
+    bool was_cancelled = false;
     {
         std::lock_guard<std::mutex> lk(ctx.run_mu);
         ctx.running.erase(task_id);
         ctx.active.erase(task_id);
+        was_cancelled = ctx.cancelled.erase(task_id) > 0;
     }
 
     int code = WIFEXITED(status) ? WEXITSTATUS(status)
              : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+    int64_t exec_us = ctx.prequal.on_task_finish(task_id, code != 0, was_cancelled, now_us());
     ctx.send((uint8_t)Msg::TaskResult,
-             join_fields({task_id, std::to_string(code), read_tail(log_path, kTailBytes)}));
+             join_fields({task_id, std::to_string(code), read_tail(log_path, kTailBytes), std::to_string(exec_us)}));
 }
 
 void kill_task(Ctx& ctx, const std::string& task_id) {
     std::lock_guard<std::mutex> lk(ctx.run_mu);
+    ctx.cancelled.insert(task_id);
     auto it = ctx.running.find(task_id);
     if (it != ctx.running.end()) ::kill(-it->second, SIGKILL);
 }
@@ -175,7 +204,13 @@ void heartbeat_loop(Ctx& ctx) {
             std::lock_guard<std::mutex> lk(ctx.run_mu);
             for (auto& [id, _] : ctx.running) ids.push_back(id);
         }
-        if (!ctx.send((uint8_t)Msg::Heartbeat, join_fields({ctx.id, join_list(ids)})))
+        ServerLoadSnapshot snap = ctx.prequal.snapshot(0, now_us());
+        int err_bp = (int)std::lround(std::clamp(snap.error_rate, 0.0, 1.0) * 10000.0);
+        if (!ctx.send((uint8_t)Msg::Heartbeat,
+                      join_fields({ctx.id, join_list(ids),
+                                   std::to_string(snap.rif),
+                                   std::to_string(snap.latency_us),
+                                   std::to_string(err_bp)})))
             return; // connection dead; main loop notices too
         for (int i = 0; i < 20 && ctx.alive && !g_stop; i++)
             std::this_thread::sleep_for(std::chrono::milliseconds(kHeartbeatMs / 20));
@@ -234,6 +269,7 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
             int mem_mb = f.size() > 5 ? atoi(f[5].c_str()) : 0;
             bool limit = f.size() > 6 && f[6] == "1";
             if (!argv.empty()) {
+                ctx.prequal.on_task_arrive(tid, now_us());
                 {
                     std::lock_guard<std::mutex> lk(ctx.run_mu);
                     ctx.active.insert(tid);
@@ -247,6 +283,9 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
             std::lock_guard<std::mutex> lk(ctx.run_mu);
             if (ctx.streaming.insert(f[0]).second)
                 std::thread(stream_task, std::ref(ctx), f[0]).detach();
+        } else if ((Msg)type == Msg::ProbeReq && f.size() >= 1) {
+            int64_t echo_ts = f.size() > 1 ? strtoll(f[1].c_str(), nullptr, 10) : 0;
+            ctx.send((uint8_t)Msg::ProbeResp, build_probe_resp(ctx.prequal, f[0], echo_ts));
         }
     }
 
