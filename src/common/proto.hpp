@@ -20,7 +20,7 @@ enum class Msg : uint8_t {
     Heartbeat,      // worker_id, RS-joined running task ids [, rif, median_lat_us, err_rate_bp]
     TaskResult,     // task_id, exit_code, output_tail [, exec_us]
     LogData,        // task_id, chunk
-    ProbeResp,      // probe_id, rif, latency_us, error_rate_bp, sample_count, oldest_inflight_us, echo_ts_us
+    ProbeResp,      // probe_id, rif, latency_us, error_rate_bp, sample_count, oldest_inflight_us, echo_ts_us [, error_samples]
 
     // cli -> scheduler
     Submit = 16,    // name, prio, cpus, mem_mb, gpus, max_retries, cwd,
