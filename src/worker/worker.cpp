@@ -11,6 +11,7 @@
 #include <mutex>
 #include <set>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -92,49 +93,49 @@ std::string build_probe_resp(const PrequalServer& srv, const std::string& probe_
 }
 
 // Handles a persistent direct Prequal probe connection from the scheduler.
-void serve_probe_conn(Ctx& ctx, Conn pc) {
+void serve_probe_conn(std::shared_ptr<Ctx> ctx, Conn pc) {
     pc.set_nodelay(true);
     pc.set_timeouts(15000, 2000);
-    while (ctx.alive && !g_stop) {
+    while (ctx->alive && !g_stop) {
         uint8_t type = 0;
         std::string payload;
         if (!pc.recv_msg(type, payload)) break;
         if ((Msg)type != Msg::ProbeReq) break;
         auto f = split_fields(payload);
         if (f.empty()) break;
-        if (!ctx.token.empty()) {
+        if (!ctx->token.empty()) {
             std::string presented = f.size() > 2 ? f[2] : "";
-            if (!const_time_eq(presented, ctx.token)) {
+            if (!const_time_eq(presented, ctx->token)) {
                 pc.send_msg((uint8_t)Msg::Error, "unauthorized probe");
                 break;
             }
         }
         int64_t echo_ts = f.size() > 1 ? strtoll(f[1].c_str(), nullptr, 10) : 0;
-        if (!pc.send_msg((uint8_t)Msg::ProbeResp, build_probe_resp(ctx.prequal, f[0], echo_ts)))
+        if (!pc.send_msg((uint8_t)Msg::ProbeResp, build_probe_resp(ctx->prequal, f[0], echo_ts)))
             break;
     }
 }
 
-void probe_accept_loop(Ctx& ctx, int listen_fd) {
-    while (ctx.alive && !g_stop) {
+void probe_accept_loop(std::shared_ptr<Ctx> ctx, int listen_fd) {
+    while (ctx->alive && !g_stop) {
         Conn pc = tcp_accept(listen_fd);
         if (!pc) {
-            if (errno == EINTR && ctx.alive && !g_stop) continue;
+            if (errno == EINTR && ctx->alive && !g_stop) continue;
             break;
         }
-        std::thread(serve_probe_conn, std::ref(ctx), std::move(pc)).detach();
+        std::thread(serve_probe_conn, ctx, std::move(pc)).detach();
     }
 }
 
-void stream_task(Ctx& ctx, const std::string& task_id) {
-    std::string path = ctx.spool_dir + "/" + task_id + ".log";
+void stream_task(std::shared_ptr<Ctx> ctx, const std::string& task_id) {
+    std::string path = ctx->spool_dir + "/" + task_id + ".log";
     int fd = -1;
     off_t pos = 0;
     for (;;) {
         bool active;
         {
-            std::lock_guard<std::mutex> lk(ctx.run_mu);
-            active = ctx.active.count(task_id) > 0;
+            std::lock_guard<std::mutex> lk(ctx->run_mu);
+            active = ctx->active.count(task_id) > 0;
         }
         if (fd < 0) {
             fd = ::open(path.c_str(), O_RDONLY);
@@ -148,7 +149,7 @@ void stream_task(Ctx& ctx, const std::string& task_id) {
             while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
                 pos += n;
                 read_any = true;
-                if (!ctx.send((uint8_t)Msg::LogData,
+                if (!ctx->send((uint8_t)Msg::LogData,
                                join_fields({task_id, sanitize(std::string(buf, (size_t)n))})))
                     { ::close(fd); return; }
             }
@@ -161,10 +162,10 @@ void stream_task(Ctx& ctx, const std::string& task_id) {
     }
 }
 
-void run_task(Ctx& ctx, const std::string& task_id, const std::string& cwd,
+void run_task(std::shared_ptr<Ctx> ctx, const std::string& task_id, const std::string& cwd,
               const std::vector<std::string>& env,
               const std::vector<std::string>& argv, int mem_mb, bool limit) {
-    std::string log_path = ctx.spool_dir + "/" + task_id + ".log";
+    std::string log_path = ctx->spool_dir + "/" + task_id + ".log";
     int logfd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
     pid_t pid = fork();
@@ -195,18 +196,18 @@ void run_task(Ctx& ctx, const std::string& task_id, const std::string& cwd,
     if (logfd >= 0) ::close(logfd);
 
     if (pid < 0) {
-        int64_t exec_us = ctx.prequal.on_task_finish(task_id, true, false, now_us());
+        int64_t exec_us = ctx->prequal.on_task_finish(task_id, true, false, now_us());
         {
-            std::lock_guard<std::mutex> lk(ctx.run_mu);
-            ctx.active.erase(task_id);
+            std::lock_guard<std::mutex> lk(ctx->run_mu);
+            ctx->active.erase(task_id);
         }
-        ctx.send((uint8_t)Msg::TaskResult,
+        ctx->send((uint8_t)Msg::TaskResult,
                   join_fields({task_id, "127", "fork failed", std::to_string(exec_us)}));
         return;
     }
     {
-        std::lock_guard<std::mutex> lk(ctx.run_mu);
-        ctx.running[task_id] = pid; // pid == pgid after setsid
+        std::lock_guard<std::mutex> lk(ctx->run_mu);
+        ctx->running[task_id] = pid; // pid == pgid after setsid
     }
 
     int status = 0;
@@ -214,16 +215,16 @@ void run_task(Ctx& ctx, const std::string& task_id, const std::string& cwd,
 
     bool was_cancelled = false;
     {
-        std::lock_guard<std::mutex> lk(ctx.run_mu);
-        ctx.running.erase(task_id);
-        ctx.active.erase(task_id);
-        was_cancelled = ctx.cancelled.erase(task_id) > 0;
+        std::lock_guard<std::mutex> lk(ctx->run_mu);
+        ctx->running.erase(task_id);
+        ctx->active.erase(task_id);
+        was_cancelled = ctx->cancelled.erase(task_id) > 0;
     }
 
     int code = WIFEXITED(status) ? WEXITSTATUS(status)
              : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
-    int64_t exec_us = ctx.prequal.on_task_finish(task_id, code != 0, was_cancelled, now_us());
-    ctx.send((uint8_t)Msg::TaskResult,
+    int64_t exec_us = ctx->prequal.on_task_finish(task_id, code != 0, was_cancelled, now_us());
+    ctx->send((uint8_t)Msg::TaskResult,
               join_fields({task_id, std::to_string(code), read_tail(log_path, kTailBytes),
                            std::to_string(exec_us)}));
 }
@@ -235,24 +236,24 @@ void kill_task(Ctx& ctx, const std::string& task_id) {
     if (it != ctx.running.end()) ::kill(-it->second, SIGKILL);
 }
 
-void heartbeat_loop(Ctx& ctx) {
+void heartbeat_loop(std::shared_ptr<Ctx> ctx) {
     int slices = 20;
-    int slice_ms = std::max(10, ctx.heartbeat_ms / slices);
-    while (ctx.alive && !g_stop) {
+    int slice_ms = std::max(10, ctx->heartbeat_ms / slices);
+    while (ctx->alive && !g_stop) {
         std::vector<std::string> ids;
         {
-            std::lock_guard<std::mutex> lk(ctx.run_mu);
-            for (auto& [id, _] : ctx.running) ids.push_back(id);
+            std::lock_guard<std::mutex> lk(ctx->run_mu);
+            for (auto& [id, _] : ctx->running) ids.push_back(id);
         }
-        ServerLoadSnapshot snap = ctx.prequal.snapshot(0, now_us());
+        ServerLoadSnapshot snap = ctx->prequal.snapshot(0, now_us());
         int err_bp = (int)std::lround(std::clamp(snap.error_rate, 0.0, 1.0) * 10000.0);
-        if (!ctx.send((uint8_t)Msg::Heartbeat,
-                       join_fields({ctx.id, join_list(ids),
+        if (!ctx->send((uint8_t)Msg::Heartbeat,
+                       join_fields({ctx->id, join_list(ids),
                                     std::to_string(snap.rif),
                                     std::to_string(snap.latency_us),
                                     std::to_string(err_bp)})))
             return; // connection dead; main loop notices too
-        for (int i = 0; i < slices && ctx.alive && !g_stop; i++)
+        for (int i = 0; i < slices && ctx->alive && !g_stop; i++)
             std::this_thread::sleep_for(std::chrono::milliseconds(slice_ms));
     }
 }
@@ -316,13 +317,13 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
     bool ever_registered = false;
 
     while (!g_stop) {
-        Ctx ctx;
-        ctx.spool_dir = spool_dir;
-        ctx.token = opts.token;
-        ctx.heartbeat_ms = std::max(200, opts.heartbeat_ms);
+        auto ctx = std::make_shared<Ctx>();
+        ctx->spool_dir = spool_dir;
+        ctx->token = opts.token;
+        ctx->heartbeat_ms = std::max(200, opts.heartbeat_ms);
 
-        ctx.conn = tcp_connect(host, port, 5000);
-        if (!ctx.conn) {
+        ctx->conn = tcp_connect(host, port, 5000);
+        if (!ctx->conn) {
             log_line("work", "cannot connect to " + host + ":" + std::to_string(port));
             if (!opts.reconnect) return 1;
             log_line("work", "retrying in " + std::to_string(backoff_ms / 1000) + "s");
@@ -332,7 +333,7 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
         }
 
         std::string auth_err;
-        if (!client_auth(ctx.conn, opts.token, &auth_err)) {
+        if (!client_auth(ctx->conn, opts.token, &auth_err)) {
             log_line("work", "auth failed: " + auth_err);
             return 1; // don't spin on bad credentials
         }
@@ -356,21 +357,21 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
             if (probe_lfd >= 0) {
                 if (advertised_probe_host.empty() && !local_ts_ip.empty() && opts.tailscale)
                     advertised_probe_host = local_ts_ip;
-                probe_thr = std::thread(probe_accept_loop, std::ref(ctx), probe_lfd);
+                probe_thr = std::thread(probe_accept_loop, ctx, probe_lfd);
             } else {
                 log_line("work", "direct probe listener unavailable; using control-channel probing");
                 actual_probe_port = 0;
             }
         }
 
-        if (!ctx.conn.send_msg((uint8_t)Msg::Register,
+        if (!ctx->conn.send_msg((uint8_t)Msg::Register,
                                 join_fields({name, std::to_string(cpus),
                                              std::to_string(mem), std::to_string(opts.gpus),
                                              join_list(labels),
                                              std::to_string(actual_probe_port),
                                              advertised_probe_host,
                                              ts_host, ts_os, ts_relay}))) {
-            ctx.alive = false;
+            ctx->alive = false;
             if (probe_lfd >= 0) { ::shutdown(probe_lfd, SHUT_RDWR); ::close(probe_lfd); }
             if (probe_thr.joinable()) probe_thr.join();
             if (!opts.reconnect) return 1;
@@ -381,31 +382,31 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
 
         uint8_t type = 0;
         std::string payload;
-        if (!ctx.conn.recv_msg(type, payload) || (Msg)type != Msg::RegAck) {
+        if (!ctx->conn.recv_msg(type, payload) || (Msg)type != Msg::RegAck) {
             log_line("work", (Msg)type == Msg::Error ? ("registration rejected: " + payload)
                                                      : "registration rejected");
-            ctx.alive = false;
+            ctx->alive = false;
             if (probe_lfd >= 0) { ::shutdown(probe_lfd, SHUT_RDWR); ::close(probe_lfd); }
             if (probe_thr.joinable()) probe_thr.join();
             return 1;
         }
 
-        ctx.id = payload;
+        ctx->id = payload;
         ever_registered = true;
         int64_t up_since = now_ms();
         std::string probe_desc = actual_probe_port > 0
                                      ? (", probe :" + std::to_string(actual_probe_port))
                                      : ", probe ctrl";
         std::string ts_desc = !local_ts_ip.empty() ? (", ts " + local_ts_ip) : "";
-        log_line("work", "registered as " + ctx.id + " (" + name + "): " +
+        log_line("work", "registered as " + ctx->id + " (" + name + "): " +
                          std::to_string(cpus) + " cpu, " + std::to_string(mem) +
                          " MB, " + std::to_string(opts.gpus) + " gpu" +
                          probe_desc + ts_desc);
 
         std::thread hb(heartbeat_loop, ctx);
 
-        while (ctx.alive && !g_stop) {
-            if (!ctx.conn.recv_msg(type, payload)) break;
+        while (ctx->alive && !g_stop) {
+            if (!ctx->conn.recv_msg(type, payload)) break;
             auto f = split_fields(payload);
             if ((Msg)type == Msg::Assign && f.size() >= 5) {
                 std::string tid = f[0], cwd = f[2];
@@ -414,43 +415,43 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
                 int mem_mb = f.size() > 5 ? atoi(f[5].c_str()) : 0;
                 bool limit = f.size() > 6 && f[6] == "1";
                 if (!argv.empty()) {
-                    ctx.prequal.on_task_arrive(tid, now_us());
+                    ctx->prequal.on_task_arrive(tid, now_us());
                     {
-                        std::lock_guard<std::mutex> lk(ctx.run_mu);
-                        ctx.active.insert(tid);
+                        std::lock_guard<std::mutex> lk(ctx->run_mu);
+                        ctx->active.insert(tid);
                     }
-                    std::thread(run_task, std::ref(ctx), tid, cwd, env, argv, mem_mb, limit)
+                    std::thread(run_task, ctx, tid, cwd, env, argv, mem_mb, limit)
                         .detach();
                 }
             } else if ((Msg)type == Msg::Kill && f.size() >= 1) {
-                kill_task(ctx, f[0]);
+                kill_task(*ctx, f[0]);
             } else if ((Msg)type == Msg::LogSub && f.size() >= 1) {
-                std::lock_guard<std::mutex> lk(ctx.run_mu);
-                if (ctx.streaming.insert(f[0]).second)
-                    std::thread(stream_task, std::ref(ctx), f[0]).detach();
+                std::lock_guard<std::mutex> lk(ctx->run_mu);
+                if (ctx->streaming.insert(f[0]).second)
+                    std::thread(stream_task, ctx, f[0]).detach();
             } else if ((Msg)type == Msg::ProbeReq && f.size() >= 1) {
                 // Control-channel probe fallback (when direct probe port disabled/unreachable).
                 int64_t echo_ts = f.size() > 1 ? strtoll(f[1].c_str(), nullptr, 10) : 0;
-                ctx.send((uint8_t)Msg::ProbeResp, build_probe_resp(ctx.prequal, f[0], echo_ts));
+                ctx->send((uint8_t)Msg::ProbeResp, build_probe_resp(ctx->prequal, f[0], echo_ts));
             }
         }
 
         // Connection ended or shutdown requested: clean up children & threads.
-        ctx.alive = false;
-        ctx.conn.close();
+        ctx->alive = false;
+        ctx->conn.close();
         if (probe_lfd >= 0) {
             ::shutdown(probe_lfd, SHUT_RDWR);
             ::close(probe_lfd);
         }
         {
-            std::lock_guard<std::mutex> lk(ctx.run_mu);
-            for (auto& [_, pgid] : ctx.running) ::kill(-pgid, SIGKILL);
+            std::lock_guard<std::mutex> lk(ctx->run_mu);
+            for (auto& [_, pgid] : ctx->running) ::kill(-pgid, SIGKILL);
         }
         if (hb.joinable()) hb.join();
         if (probe_thr.joinable()) probe_thr.join();
 
         if (g_stop || !opts.reconnect) {
-            log_line("work", ctx.id + " stopped");
+            log_line("work", ctx->id + " stopped");
             return 0;
         }
         if (now_ms() - up_since > 10000) backoff_ms = 1000;
