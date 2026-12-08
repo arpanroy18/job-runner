@@ -406,6 +406,214 @@ bool Scheduler::send_to_worker(Worker& w, uint8_t type, const std::string& paylo
     return w.conn.send_msg(type, payload);
 }
 
+// ------------------------------------------------------------------ probing
+
+void Scheduler::notify_prober() {
+    if (opts_.prequal.policy != SchedPolicy::Prequal) return;
+    {
+        std::lock_guard<std::mutex> lk(prober_mu_);
+        prober_wake_ = true;
+    }
+    prober_cv_.notify_one();
+}
+
+void Scheduler::notify_dispatch() {
+    if (opts_.prequal.policy == SchedPolicy::PrequalSync) {
+        {
+            std::lock_guard<std::mutex> lk(sync_mu_);
+            sync_wake_ = true;
+        }
+        sync_cv_.notify_one();
+    }
+}
+
+void Scheduler::drop_probe_link(const std::string& worker_id) {
+    std::lock_guard<std::mutex> lk(probe_links_mu_);
+    probe_links_.erase(worker_id);
+}
+
+std::vector<ProbeTarget> Scheduler::snapshot_live_targets_locked() const {
+    std::vector<ProbeTarget> out;
+    out.reserve(workers_.size());
+    for (const auto& [_, wp] : workers_) {
+        if (!wp->alive || wp->draining) continue;
+        out.push_back(ProbeTarget{wp->id, wp->probe_host, wp->probe_port, wp});
+    }
+    return out;
+}
+
+bool Scheduler::probe_worker_direct(const ProbeTarget& t, const std::string& probe_id,
+                                    int64_t send_ts_us, ProbeSample& out) {
+    if (t.probe_port <= 0 || t.probe_host.empty()) return false;
+    std::shared_ptr<ProbeLink> link;
+    {
+        std::lock_guard<std::mutex> lk(probe_links_mu_);
+        auto& slot = probe_links_[t.worker_id];
+        if (!slot) slot = std::make_shared<ProbeLink>();
+        link = slot;
+    }
+
+    int timeout_ms = std::max(50, opts_.prequal.probe_timeout_ms);
+    std::lock_guard<std::mutex> lk(link->mu);
+    if (!link->conn) {
+        link->conn = tcp_connect(t.probe_host, t.probe_port, timeout_ms);
+        if (!link->conn) return false;
+        link->conn.set_nodelay(true);
+        link->conn.set_timeouts(timeout_ms, timeout_ms);
+    }
+
+    std::string req = opts_.token.empty()
+                          ? join_fields({probe_id, std::to_string(send_ts_us)})
+                          : join_fields({probe_id, std::to_string(send_ts_us), opts_.token});
+    if (!link->conn.send_msg((uint8_t)Msg::ProbeReq, req)) {
+        link->conn.close();
+        return false;
+    }
+    uint8_t rtype = 0;
+    std::string body;
+    if (!link->conn.recv_msg(rtype, body) || (Msg)rtype != Msg::ProbeResp) {
+        link->conn.close();
+        return false;
+    }
+    int64_t recv_ts_us = now_us();
+    auto f = split_fields(body);
+    if (f.empty() || f[0] != probe_id) {
+        link->conn.close();
+        return false;
+    }
+    return parse_probe_resp_fields(t.worker_id, f, recv_ts_us, out);
+}
+
+bool Scheduler::probe_worker_ctrl(const ProbeTarget& t, const std::string& probe_id,
+                                  int64_t send_ts_us, ProbeSample& out) {
+    if (!t.worker || !t.worker->alive) return false;
+    auto pending = std::make_shared<PendingCtrlProbe>();
+    {
+        std::lock_guard<std::mutex> lk(pending_probes_mu_);
+        pending_ctrl_probes_[probe_id] = pending;
+    }
+
+    std::string req = join_fields({probe_id, std::to_string(send_ts_us)});
+    if (!send_to_worker(*t.worker, (uint8_t)Msg::ProbeReq, req)) {
+        std::lock_guard<std::mutex> lk(pending_probes_mu_);
+        pending_ctrl_probes_.erase(probe_id);
+        return false;
+    }
+
+    int timeout_ms = std::max(50, opts_.prequal.probe_timeout_ms);
+    bool ok = false;
+    {
+        std::unique_lock<std::mutex> lk(pending->mu);
+        ok = pending->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                                  [&] { return pending->done || stopping_.load(); });
+        if (ok && pending->done) out = pending->sample;
+        else ok = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(pending_probes_mu_);
+        pending_ctrl_probes_.erase(probe_id);
+    }
+    return ok;
+}
+
+void Scheduler::on_probe_resp_ctrl(const std::string& worker_id,
+                                   const std::vector<std::string>& f) {
+    if (f.empty()) return;
+    std::shared_ptr<PendingCtrlProbe> pending;
+    {
+        std::lock_guard<std::mutex> lk(pending_probes_mu_);
+        auto it = pending_ctrl_probes_.find(f[0]);
+        if (it == pending_ctrl_probes_.end()) return;
+        pending = it->second;
+    }
+    int64_t recv_ts_us = now_us();
+    ProbeSample s;
+    if (!parse_probe_resp_fields(worker_id, f, recv_ts_us, s)) return;
+    {
+        std::lock_guard<std::mutex> lk(pending->mu);
+        pending->sample = std::move(s);
+        pending->done = true;
+    }
+    pending->cv.notify_one();
+}
+
+bool Scheduler::probe_worker(const ProbeTarget& t, ProbeSample& out) {
+    std::string probe_id = "p-" + std::to_string(next_probe_++);
+    int64_t send_ts_us = now_us();
+    prequal_.record_probe_sent(1);
+    if (probe_worker_direct(t, probe_id, send_ts_us, out)) return true;
+    // Fallback over control channel (e.g. asymmetric Tailscale firewall or probe-port disabled).
+    if (probe_worker_ctrl(t, probe_id, send_ts_us, out)) return true;
+    prequal_.record_probe_failure();
+    return false;
+}
+
+void Scheduler::prober_loop() {
+    int idle_ms = std::max(100, opts_.prequal.idle_probe_ms);
+    while (!stopping_) {
+        {
+            std::unique_lock<std::mutex> lk(prober_mu_);
+            prober_cv_.wait_for(lk, std::chrono::milliseconds(idle_ms),
+                                [&] { return prober_wake_ || stopping_.load(); });
+            prober_wake_ = false;
+        }
+        if (stopping_) break;
+
+        std::vector<ProbeTarget> live;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            live = snapshot_live_targets_locked();
+        }
+        if (live.empty()) continue;
+
+        int want = prequal_.take_pending_probes();
+        int64_t now = now_ms();
+        if (want <= 0 && now - last_probe_ts_.load() >= idle_ms) {
+            // Idle refresh keeps probe pool populated and accurate during quiet periods.
+            want = (int)std::min(live.size(), (size_t)std::max(1, (int)std::ceil(opts_.prequal.r_probe)));
+        }
+        if (want <= 0) continue;
+
+        last_probe_ts_.store(now);
+        want = std::min(want, 32);
+
+        std::unordered_map<std::string, ProbeTarget> by_id;
+        std::vector<std::string> ids;
+        ids.reserve(live.size());
+        for (const auto& t : live) {
+            ids.push_back(t.worker_id);
+            by_id.emplace(t.worker_id, t);
+        }
+
+        // Sample uniformly at random without replacement in rounds.
+        std::vector<ProbeTarget> batch;
+        batch.reserve((size_t)want);
+        while ((int)batch.size() < want) {
+            size_t need = (size_t)(want - (int)batch.size());
+            auto picked = prequal_.sample_targets(ids, need);
+            if (picked.empty()) break;
+            for (const auto& id : picked) batch.push_back(by_id.at(id));
+        }
+
+        size_t n_live = live.size();
+        // Run probes in bounded parallel waves so a slow/dead Tailscale node never stalls the rest.
+        for (size_t off = 0; off < batch.size() && !stopping_; off += kMaxConcurrentProbes) {
+            size_t end = std::min(batch.size(), off + kMaxConcurrentProbes);
+            std::vector<std::thread> thrs;
+            thrs.reserve(end - off);
+            for (size_t i = off; i < end; i++) {
+                ProbeTarget tgt = batch[i];
+                thrs.emplace_back([this, tgt, n_live]() {
+                    ProbeSample s;
+                    if (probe_worker(tgt, s))
+                        prequal_.record_probe(s, n_live, now_ms());
+                });
+            }
+            for (auto& th : thrs) th.join();
+        }
+    }
+}
+
 // ------------------------------------------------------------------ dispatch
 
 // Move blocked jobs forward when their dependencies resolve: all deps done
