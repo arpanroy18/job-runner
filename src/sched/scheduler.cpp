@@ -272,56 +272,119 @@ void Scheduler::on_register(Conn c, const std::vector<std::string>& f) {
         c.send_msg((uint8_t)Msg::Error, "bad register");
         return;
     }
-    Worker* w;
+    std::shared_ptr<Worker> w;
     std::string wid;
     {
         std::lock_guard<std::mutex> lk(mu_);
         wid = "w-" + std::to_string(next_worker_++);
-        w = &workers_.try_emplace(wid).first->second;
+        w = std::make_shared<Worker>();
         w->id = wid;
         w->name = f[0].empty() ? wid : f[0];
         w->peer = c.peer;
-        w->cpus = to_int(f[1], 1);
-        w->mem_mb = to_int(f[2], 0);
-        w->gpus = to_int(f[3], 0);
+        w->peer_ip = c.peer_ip();
+        w->is_tailscale = tailscale::is_tailscale_ip(w->peer_ip);
+        w->cpus = std::max(1, to_int(f[1], 1));
+        w->mem_mb = std::max(0, to_int(f[2], 0));
+        w->gpus = std::max(0, to_int(f[3], 0));
         if (f.size() > 4)
-            for (const auto& l : split_list(f[4])) w->labels.insert(l);
+            for (const auto& l : split_list(f[4]))
+                if (!l.empty()) w->labels.insert(l);
+        if (f.size() > 5) w->probe_port = std::max(0, to_int(f[5], 0));
+        if (f.size() > 6 && !f[6].empty()) w->probe_host = f[6];
+        else w->probe_host = w->peer_ip;
+        if (f.size() > 7) w->ts_host = f[7];
+        if (f.size() > 8) w->ts_os = f[8];
+        if (f.size() > 9) w->ts_relay = f[9];
+
+        // Enrich from scheduler's view of tailnet if worker didn't supply metadata.
+        if (ts_status_.available) {
+            if (const auto* n = tailscale::find_node_by_ip(ts_status_, w->peer_ip)) {
+                w->is_tailscale = true;
+                if (w->ts_host.empty()) w->ts_host = n->short_name;
+                if (w->ts_os.empty()) w->ts_os = n->os;
+                if (w->ts_relay.empty()) w->ts_relay = n->relay;
+            }
+        }
+
         w->last_seen = now_ms();
         w->conn = std::move(c);
+        workers_.emplace(wid, w);
         if (!send_to_worker(*w, (uint8_t)Msg::RegAck, wid)) {
             workers_.erase(wid);
             return;
         }
+
+        std::string extra;
+        if (w->probe_port > 0) extra += ", probe " + format_peer(w->probe_host, (uint16_t)w->probe_port);
+        else extra += ", probe ctrl";
+        if (w->is_tailscale) extra += ", ts";
         log_line("sched", "worker " + wid + " (" + w->name + ") up: " +
                           std::to_string(w->cpus) + " cpu, " +
                           std::to_string(w->mem_mb) + " MB, " +
-                          std::to_string(w->gpus) + " gpu");
-        dispatch();
+                          std::to_string(w->gpus) + " gpu" + extra);
+        if (opts_.prequal.policy != SchedPolicy::PrequalSync) dispatch_locked();
     }
+
+    notify_prober();
+    if (opts_.prequal.policy == SchedPolicy::PrequalSync) notify_dispatch();
 
     for (;;) {
-        uint8_t type;
+        uint8_t type = 0;
         std::string payload;
         if (!w->conn.recv_msg(type, payload)) break;
-        auto f = split_fields(payload);
-        std::lock_guard<std::mutex> lk(mu_);
-        if (!w->alive) break;
-        w->last_seen = now_ms();
-        if ((Msg)type == Msg::TaskResult) on_task_result(f);
-        else if ((Msg)type == Msg::LogData) on_log_data(f);
-        // Heartbeat: timestamp updated above; running-task ids in f[1] are
-        // advisory (scheduler is authoritative).
+        auto mf = split_fields(payload);
+
+        // Handle control-channel probe responses outside mu_ to unblock waiting prober immediately.
+        if ((Msg)type == Msg::ProbeResp) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (w->alive) w->last_seen = now_ms();
+            }
+            on_probe_resp_ctrl(wid, mf);
+            continue;
+        }
+
+        bool need_sync_wake = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!w->alive) break;
+            w->last_seen = now_ms();
+            if ((Msg)type == Msg::TaskResult) {
+                on_task_result(mf);
+                if (opts_.prequal.policy == SchedPolicy::PrequalSync) need_sync_wake = true;
+            } else if ((Msg)type == Msg::LogData) {
+                on_log_data(mf);
+            } else if ((Msg)type == Msg::Heartbeat) {
+                on_heartbeat(*w, mf);
+            }
+        }
+        if (need_sync_wake) notify_dispatch();
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
-    if (w->alive) kill_worker(*w);
-    dispatch();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (w->alive) kill_worker(*w);
+        if (opts_.prequal.policy != SchedPolicy::PrequalSync) dispatch_locked();
+    }
+    drop_probe_link(wid);
+    if (opts_.prequal.policy == SchedPolicy::PrequalSync) notify_dispatch();
+}
+
+void Scheduler::on_heartbeat(Worker& w, const std::vector<std::string>& f) {
+    // Heartbeat: worker_id, running_ids(RS) [, rif, median_lat_us, err_rate_bp]
+    if (f.size() >= 3) {
+        int rif = std::max(0, to_int(f[2], 0));
+        int64_t lat = f.size() > 3 ? strtoll(f[3].c_str(), nullptr, 10) : -1;
+        double err = f.size() > 4 ? std::clamp(to_int(f[4], 0) / 10000.0, 0.0, 1.0) : -1.0;
+        prequal_.update_heartbeat_signal(w.id, rif, lat, err, now_ms());
+    }
 }
 
 void Scheduler::kill_worker(Worker& w) {
     w.alive = false;
     w.conn.close();
-    auto lost = std::move(w.tasks); // requeue each task's job
+    prequal_.remove_worker(w.id);
+    auto lost = std::move(w.tasks);
     w.used_cpus = w.used_mem = w.used_gpus = 0;
     log_line("sched", "worker " + w.id + " lost");
     for (const auto& tid : lost) {
@@ -329,7 +392,9 @@ void Scheduler::kill_worker(Worker& w) {
         if (it == tasks_.end()) continue;
         Task t = it->second;
         tasks_.erase(it);
-        Job& j = jobs_.at(t.job_id);
+        auto jit = jobs_.find(t.job_id);
+        if (jit == jobs_.end()) continue;
+        Job& j = jit->second;
         j.worker_id.clear();
         j.task_id.clear();
         fail_or_retry(j, "worker lost");
