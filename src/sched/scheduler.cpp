@@ -1,25 +1,49 @@
 #include "scheduler.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstring>
-#include <algorithm>
+#include <errno.h>
 #include <thread>
 #include <unistd.h>
-#include <errno.h>
 
 #include "../common/proto.hpp"
 #include "../common/util.hpp"
 
 namespace jr {
 
-static constexpr int64_t kHeartbeatTimeoutMs = 6000;
 static constexpr size_t kMaxJobName = 40;
+static constexpr size_t kMaxConcurrentProbes = 8;
 
 namespace {
 std::atomic<bool> g_stop{false};
 void on_signal(int) { g_stop = true; }
+
+bool parse_probe_resp_fields(const std::string& worker_id,
+                             const std::vector<std::string>& f,
+                             int64_t recv_ts_us,
+                             ProbeSample& out) {
+    if (f.size() < 3) return false;
+    out.worker_id = worker_id;
+    out.rif = std::max(0, atoi(f[1].c_str()));
+    out.latency_us = std::max<int64_t>(0, strtoll(f[2].c_str(), nullptr, 10));
+    if (f.size() > 3) {
+        int err_bp = atoi(f[3].c_str());
+        out.error_rate = std::clamp(err_bp / 10000.0, 0.0, 1.0);
+    }
+    if (f.size() > 4) out.sample_count = std::max(0, atoi(f[4].c_str()));
+    if (f.size() > 5) out.oldest_inflight_us = std::max<int64_t>(0, strtoll(f[5].c_str(), nullptr, 10));
+    if (f.size() > 6) {
+        int64_t echo_ts = strtoll(f[6].c_str(), nullptr, 10);
+        if (echo_ts > 0 && recv_ts_us >= echo_ts)
+            out.rtt_us = recv_ts_us - echo_ts;
+    }
+    if (f.size() > 7) out.error_samples = std::max(0, atoi(f[7].c_str()));
+    return true;
+}
+
 } // namespace
 
 const char* state_name(JobState s) {
@@ -48,17 +72,49 @@ static int to_int(const std::string& s, int fallback = -1) {
 // ---------------------------------------------------------------- main loop
 
 int Scheduler::run(int port, const std::string& state_dir) {
-    if (!journal_.open(state_dir + "/journal")) {
-        log_line("sched", "cannot open journal in " + state_dir);
+    SchedulerOpts o;
+    o.port = port;
+    o.state_dir = state_dir;
+    return run(o);
+}
+
+int Scheduler::run(const SchedulerOpts& opts) {
+    opts_ = opts;
+    if (opts_.heartbeat_timeout_ms < 1000) opts_.heartbeat_timeout_ms = 1000;
+    prequal_.set_config(opts_.prequal);
+    g_stop = false;
+    stopping_ = false;
+
+    if (!journal_.open(opts_.state_dir + "/journal")) {
+        log_line("sched", "cannot open journal in " + opts_.state_dir);
         return 1;
     }
     recover();
 
-    int lfd = tcp_listen(port);
+    // Detect Tailscale status (used for --tailscale bind + peer enrichment).
+    ts_status_ = tailscale::query_status(1500);
+    std::string bind_target = opts_.bind_addr;
+    if (opts_.tailscale && bind_target.empty()) {
+        std::string ts_ip = ts_status_.available
+                                ? (!ts_status_.self.ipv4.empty() ? ts_status_.self.ipv4
+                                                                 : ts_status_.self.ipv6)
+                                : tailscale::preferred_local_ip();
+        if (!ts_ip.empty()) {
+            bind_target = ts_ip;
+        } else {
+            log_line("sched", "warning: --tailscale set but no local Tailscale IP found; "
+                              "binding all interfaces");
+        }
+    }
+
+    int lfd = tcp_listen(bind_target, opts_.port);
     if (lfd < 0) {
-        log_line("sched", "cannot listen on port " + std::to_string(port) + ": " + strerror(errno));
+        log_line("sched", "cannot listen on " +
+                          (bind_target.empty() ? std::string("*") : bind_target) +
+                          ":" + std::to_string(opts_.port) + ": " + strerror(errno));
         return 1;
     }
+    bind_ip_desc_ = (bind_target.empty() ? "*" : bind_target) + ":" + std::to_string(opts_.port);
 
     struct sigaction sa{};
     sa.sa_handler = on_signal;
@@ -66,9 +122,24 @@ int Scheduler::run(int port, const std::string& state_dir) {
     sigaction(SIGTERM, &sa, nullptr);
     signal(SIGPIPE, SIG_IGN);
 
-    log_line("sched", "listening on :" + std::to_string(port) +
-                      ", state dir " + state_dir);
+    std::string flags;
+    if (opts_.tailscale_only) flags += ", tailscale-only";
+    if (!opts_.token.empty()) flags += ", auth=token";
+    if (ts_status_.available && !ts_status_.self.short_name.empty())
+        flags += ", ts=" + ts_status_.self.short_name;
+
+    log_line("sched", "listening on " + bind_ip_desc_ +
+                      ", policy " + policy_name(opts_.prequal.policy) +
+                      flags +
+                      ", state dir " + opts_.state_dir);
+
     std::thread janitor(&Scheduler::janitor_loop, this);
+    std::thread prober;
+    if (opts_.prequal.policy == SchedPolicy::Prequal)
+        prober = std::thread(&Scheduler::prober_loop, this);
+    std::thread sync_disp;
+    if (opts_.prequal.policy == SchedPolicy::PrequalSync)
+        sync_disp = std::thread(&Scheduler::sync_dispatch_loop, this);
 
     while (!g_stop) {
         Conn c = tcp_accept(lfd);
@@ -80,8 +151,23 @@ int Scheduler::run(int port, const std::string& state_dir) {
     }
 
     stopping_ = true;
+    {
+        std::lock_guard<std::mutex> lk(prober_mu_);
+        prober_wake_ = true;
+    }
+    prober_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(sync_mu_);
+        sync_wake_ = true;
+    }
+    sync_cv_.notify_all();
+
     ::close(lfd);
     janitor.join();
+    if (prober.joinable()) prober.join();
+    if (sync_disp.joinable()) sync_disp.join();
+    while (active_sync_probes_.load() > 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     {
         std::lock_guard<std::mutex> lk(mu_);
         maybe_compact(true);
@@ -91,19 +177,45 @@ int Scheduler::run(int port, const std::string& state_dir) {
 }
 
 void Scheduler::serve_conn(Conn c) {
-    uint8_t type;
+    // Optional Tailscale-only network guard (always permits loopback).
+    if (opts_.tailscale_only) {
+        std::string pip = c.peer_ip();
+        if (!tailscale::is_tailscale_or_loopback(pip)) {
+            log_line("sched", "rejected non-tailscale peer " + c.peer);
+            c.send_msg((uint8_t)Msg::Error, "access denied: tailscale-only scheduler");
+            return;
+        }
+    }
+
+    uint8_t type = 0;
     std::string payload;
     if (!c.recv_msg(type, payload)) return;
+
+    // Optional shared-secret authentication preamble.
+    if (!opts_.token.empty()) {
+        if ((Msg)type != Msg::Auth || !const_time_eq(payload, opts_.token)) {
+            log_line("sched", "auth rejected from " + c.peer);
+            c.send_msg((uint8_t)Msg::Error, "unauthorized: invalid or missing token");
+            return;
+        }
+        if (!c.send_msg((uint8_t)Msg::AuthAck, "")) return;
+        if (!c.recv_msg(type, payload)) return;
+    } else if ((Msg)type == Msg::Auth) {
+        // Client sent token to an open scheduler; ack politely and continue.
+        if (!c.send_msg((uint8_t)Msg::AuthAck, "")) return;
+        if (!c.recv_msg(type, payload)) return;
+    }
+
     auto f = split_fields(payload);
 
     if ((Msg)type == Msg::Register) {
-        on_register(std::move(c), f); // takes ownership, runs until worker drops
+        on_register(std::move(c), f); // owns conn, runs until worker drops
         return;
     }
 
     if ((Msg)type == Msg::SubLogs) {
         std::lock_guard<std::mutex> lk(mu_);
-        on_sub_logs(std::move(c), f); // takes ownership until LogEnd
+        on_sub_logs(std::move(c), f); // owns conn until LogEnd
         return;
     }
 
@@ -117,10 +229,10 @@ void Scheduler::serve_conn(Conn c) {
             case Msg::CancelJob:
                 on_cancel(c, f);
                 return;
-            case Msg::ListJobs:    reply = job_table(); break;
-            case Msg::ListWorkers: reply = worker_table(); break;
-            case Msg::JobInfo:     reply = f.empty() ? "usage: info <job>" : job_info(f[0]); break;
-            case Msg::Stats:       reply = stats(); break;
+            case Msg::ListJobs:     reply = job_table(); break;
+            case Msg::ListWorkers:  reply = worker_table(); break;
+            case Msg::JobInfo:      reply = f.empty() ? "usage: info <job>" : job_info(f[0]); break;
+            case Msg::Stats:        reply = stats(); break;
             case Msg::JobState: {
                 auto it = f.empty() ? jobs_.end() : jobs_.find(f[0]);
                 reply = it == jobs_.end()
@@ -130,17 +242,20 @@ void Scheduler::serve_conn(Conn c) {
                 break;
             }
             case Msg::DrainWorker: {
-                if (f.size() < 2) { c.send_msg((uint8_t)Msg::Error, "usage: drain <worker> [0|1]"); return; }
+                if (f.size() < 2) {
+                    c.send_msg((uint8_t)Msg::Error, "usage: drain <worker> [0|1]");
+                    return;
+                }
                 auto it = workers_.find(f[0]);
-                if (it == workers_.end() || !it->second.alive) {
+                if (it == workers_.end() || !it->second->alive) {
                     c.send_msg((uint8_t)Msg::Error, "no live worker: " + f[0]);
                     return;
                 }
-                it->second.draining = f[1] != "0";
+                it->second->draining = f[1] != "0";
                 c.send_msg((uint8_t)Msg::Reply,
-                           f[0] + (it->second.draining ? " draining\n" : " undrained\n"));
+                           f[0] + (it->second->draining ? " draining\n" : " undrained\n"));
                 dispatch();
-                return;
+                break;
             }
             default:
                 c.send_msg((uint8_t)Msg::Error, "unknown request");
