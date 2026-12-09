@@ -614,6 +614,54 @@ void Scheduler::prober_loop() {
     }
 }
 
+std::vector<ProbeSample> Scheduler::probe_sync_batch(const std::vector<ProbeTarget>& targets,
+                                                     int fanout, int wait_n) {
+    if (targets.empty()) return {};
+    std::unordered_map<std::string, ProbeTarget> by_id;
+    std::vector<std::string> ids;
+    ids.reserve(targets.size());
+    for (const auto& t : targets) {
+        ids.push_back(t.worker_id);
+        by_id.emplace(t.worker_id, t);
+    }
+    int d = std::max(1, std::min(fanout, (int)targets.size()));
+    int quorum = wait_n > 0 ? std::min(wait_n, d) : std::max(1, d - 1);
+    auto picked = prequal_.sample_targets(ids, (size_t)d);
+
+    struct SharedState {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<ProbeSample> results;
+        int finished = 0;
+        int total = 0;
+    };
+    auto st = std::make_shared<SharedState>();
+    st->total = (int)picked.size();
+
+    for (const auto& wid : picked) {
+        ProbeTarget tgt = by_id.at(wid);
+        active_sync_probes_.fetch_add(1);
+        std::thread([this, tgt, st]() {
+            ProbeSample s;
+            bool ok = probe_worker(tgt, s);
+            {
+                std::lock_guard<std::mutex> lk(st->mu);
+                if (ok) st->results.push_back(std::move(s));
+                st->finished++;
+            }
+            st->cv.notify_all();
+            active_sync_probes_.fetch_sub(1);
+        }).detach();
+    }
+
+    int timeout_ms = std::max(50, opts_.prequal.probe_timeout_ms);
+    std::unique_lock<std::mutex> lk(st->mu);
+    st->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+        return (int)st->results.size() >= quorum || st->finished >= st->total || stopping_.load();
+    });
+    return st->results;
+}
+
 // ------------------------------------------------------------------ dispatch
 
 // Move blocked jobs forward when their dependencies resolve: all deps done
