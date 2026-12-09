@@ -220,6 +220,7 @@ void Scheduler::serve_conn(Conn c) {
     }
 
     std::string reply;
+    bool need_sync_wake = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         switch ((Msg)type) {
@@ -233,6 +234,7 @@ void Scheduler::serve_conn(Conn c) {
             case Msg::ListWorkers:  reply = worker_table(); break;
             case Msg::JobInfo:      reply = f.empty() ? "usage: info <job>" : job_info(f[0]); break;
             case Msg::Stats:        reply = stats(); break;
+            case Msg::PrequalStats: reply = prequal_report(); break;
             case Msg::JobState: {
                 auto it = f.empty() ? jobs_.end() : jobs_.find(f[0]);
                 reply = it == jobs_.end()
@@ -252,9 +254,15 @@ void Scheduler::serve_conn(Conn c) {
                     return;
                 }
                 it->second->draining = f[1] != "0";
+                if (it->second->draining) {
+                    prequal_.remove_worker(it->first);
+                } else {
+                    notify_prober();
+                }
                 c.send_msg((uint8_t)Msg::Reply,
                            f[0] + (it->second->draining ? " draining\n" : " undrained\n"));
-                dispatch();
+                if (opts_.prequal.policy == SchedPolicy::PrequalSync) need_sync_wake = true;
+                else dispatch_locked();
                 break;
             }
             default:
@@ -262,7 +270,8 @@ void Scheduler::serve_conn(Conn c) {
                 return;
         }
     }
-    c.send_msg((uint8_t)Msg::Reply, reply);
+    if (need_sync_wake) notify_dispatch();
+    if (!reply.empty()) c.send_msg((uint8_t)Msg::Reply, reply);
 }
 
 // ------------------------------------------------------------------ workers
@@ -944,13 +953,11 @@ void Scheduler::on_log_data(const std::vector<std::string>& f) {
             i++;
         } else {
             s.conn.close();
-            subs.erase(subs.begin() + i);
+            subs.erase(subs.begin() + (ptrdiff_t)i);
         }
     }
 }
 
-// `jr logs <job> [-f]`: replay stored tail, then (with -f) stream live chunks
-// relayed from the worker until the job reaches a terminal state.
 void Scheduler::on_sub_logs(Conn c, const std::vector<std::string>& f) {
     if (f.empty()) {
         c.send_msg((uint8_t)Msg::Error, "usage: logs <job> [-f]");
@@ -971,11 +978,10 @@ void Scheduler::on_sub_logs(Conn c, const std::vector<std::string>& f) {
     auto sub = std::make_shared<Sub>();
     sub->conn = std::move(c);
     subs_[j.id].push_back(sub);
-    // If the job is already running, ask the worker to start streaming.
     if (j.state == JobState::Running && !j.task_id.empty()) {
         auto wit = workers_.find(j.worker_id);
-        if (wit != workers_.end() && wit->second.alive)
-            send_to_worker(wit->second, (uint8_t)Msg::LogSub, j.task_id);
+        if (wit != workers_.end() && wit->second->alive)
+            send_to_worker(*wit->second, (uint8_t)Msg::LogSub, j.task_id);
     }
 }
 
@@ -1024,7 +1030,6 @@ void Scheduler::on_submit(Conn& c, const std::vector<std::string>& f) {
             c.send_msg((uint8_t)Msg::Error, "unknown dependency: " + d);
             return;
         }
-        // A failed dep lands in Blocked; promote_blocked fails it immediately.
         if (it->second.state != JobState::Done) unmet = true;
     }
     std::string id = j.id;
@@ -1034,7 +1039,8 @@ void Scheduler::on_submit(Conn& c, const std::vector<std::string>& f) {
     log_line("sched", "job " + id + " submitted");
     if (unmet) jobs_.at(id).state = JobState::Blocked;
     maybe_compact();
-    dispatch();
+    if (opts_.prequal.policy == SchedPolicy::PrequalSync) notify_dispatch();
+    else dispatch_locked();
 }
 
 void Scheduler::on_cancel(Conn& c, const std::vector<std::string>& f) {
@@ -1050,16 +1056,16 @@ void Scheduler::on_cancel(Conn& c, const std::vector<std::string>& f) {
     Job& j = it->second;
     if (j.state == JobState::Done || j.state == JobState::Failed ||
         j.state == JobState::Cancelled) {
-        c.send_msg((uint8_t)Msg::Reply, f[0] + " already " + state_name(j.state));
+        c.send_msg((uint8_t)Msg::Reply, f[0] + " already " + state_name(j.state) + "\n");
         return;
     }
-    Worker* w = nullptr;
+    std::shared_ptr<Worker> w;
     std::string task = j.task_id;
     if (j.state == JobState::Running) {
         auto tit = tasks_.find(j.task_id);
         if (tit != tasks_.end()) {
             auto wit = workers_.find(tit->second.worker_id);
-            if (wit != workers_.end()) w = &wit->second;
+            if (wit != workers_.end()) w = wit->second;
             release_task(tit->second);
         }
     }
@@ -1067,7 +1073,8 @@ void Scheduler::on_cancel(Conn& c, const std::vector<std::string>& f) {
     if (w) send_to_worker(*w, (uint8_t)Msg::Kill, task);
     c.send_msg((uint8_t)Msg::Reply, "cancelled " + f[0] + "\n");
     log_line("sched", "job " + f[0] + " cancelled");
-    dispatch();
+    if (opts_.prequal.policy == SchedPolicy::PrequalSync) notify_dispatch();
+    else dispatch_locked();
 }
 
 // ------------------------------------------------------------------ replies
@@ -1289,12 +1296,23 @@ void Scheduler::maybe_compact(bool force) {
 void Scheduler::janitor_loop() {
     while (!stopping_) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard<std::mutex> lk(mu_);
-        int64_t now = now_ms();
-        for (auto& [_, w] : workers_)
-            if (w.alive && now - w.last_seen > kHeartbeatTimeoutMs)
-                kill_worker(w);
-        dispatch();
+        bool need_sync = false;
+        std::vector<std::string> dropped;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            int64_t now = now_ms();
+            for (auto& [wid, wp] : workers_) {
+                if (wp->alive && now - wp->last_seen > opts_.heartbeat_timeout_ms) {
+                    kill_worker(*wp);
+                    dropped.push_back(wid);
+                }
+            }
+            prequal_.purge_stale(now);
+            if (opts_.prequal.policy == SchedPolicy::PrequalSync) need_sync = true;
+            else dispatch_locked();
+        }
+        for (const auto& wid : dropped) drop_probe_link(wid);
+        if (need_sync) notify_dispatch();
     }
 }
 
