@@ -1108,28 +1108,52 @@ std::string Scheduler::job_table() const {
 
 std::string Scheduler::worker_table() const {
     std::vector<const Worker*> ws;
-    for (auto& [_, w] : workers_) ws.push_back(&w);
+    size_t live = 0;
+    for (auto& [_, wp] : workers_) {
+        ws.push_back(wp.get());
+        if (wp->alive && !wp->draining) live++;
+    }
     std::sort(ws.begin(), ws.end(),
               [](const Worker* a, const Worker* b) { return a->id < b->id; });
 
-    std::string out;
-    char line[384];
-    snprintf(line, sizeof(line), "%-7s %-14s %-21s %-8s %-9s %-15s %-5s %5s  %-8s %s\n",
-             "WORKER", "NAME", "PEER", "STATE", "CPU", "MEM(MB)", "GPU", "TASKS",
-             "LAST-BEAT", "LABELS");
-    out += line;
     int64_t now = now_ms();
+    PrequalStatsSnapshot pq = prequal_.snapshot(live, now);
+
+    std::string out;
+    char line[512];
+    snprintf(line, sizeof(line),
+             "%-7s %-14s %-22s %-6s %-7s %-11s %-4s %-3s %-8s %-8s %-6s %s\n",
+             "WORKER", "NAME", "PEER", "STATE", "CPU", "MEM(MB)", "GPU",
+             "RIF", "LAT", "RTT", "BEAT", "LABELS");
+    out += line;
     for (const Worker* w : ws) {
-        char cpu[16], mem[24], gpu[16];
+        char cpu[16], mem[24], gpu[16], rif_s[12];
         snprintf(cpu, sizeof(cpu), "%d/%d", w->used_cpus, w->cpus);
         snprintf(mem, sizeof(mem), "%d/%d", w->used_mem, w->mem_mb);
         snprintf(gpu, sizeof(gpu), "%d/%d", w->used_gpus, w->gpus);
         std::string labels;
         for (const auto& l : w->labels) { if (!labels.empty()) labels += ','; labels += l; }
         const char* st = !w->alive ? "lost" : w->draining ? "drain" : "up";
-        snprintf(line, sizeof(line), "%-7s %-14s %-21s %-8s %-9s %-15s %-5s %5zu  %-8s %s\n",
-                 w->id.c_str(), w->name.c_str(), w->peer.c_str(), st,
-                 cpu, mem, gpu, w->tasks.size(),
+
+        std::string peer_disp = w->peer;
+        if (w->is_tailscale && !w->ts_host.empty())
+            peer_disp = w->ts_host + " (ts)";
+        if (peer_disp.size() > 22) peer_disp = peer_disp.substr(0, 19) + "...";
+
+        std::string lat_s = "-", rtt_s = "-";
+        auto lit = pq.latest.find(w->id);
+        if (lit != pq.latest.end()) {
+            snprintf(rif_s, sizeof(rif_s), "%d", lit->second.rif);
+            lat_s = fmt_latency_us(lit->second.latency_us);
+            if (lit->second.rtt_us > 0) rtt_s = fmt_latency_us(lit->second.rtt_us);
+        } else {
+            snprintf(rif_s, sizeof(rif_s), "%zu", w->tasks.size());
+        }
+
+        snprintf(line, sizeof(line),
+                 "%-7s %-14s %-22s %-6s %-7s %-11s %-4s %-3s %-8s %-8s %-6s %s\n",
+                 w->id.c_str(), w->name.c_str(), peer_disp.c_str(), st,
+                 cpu, mem, gpu, rif_s, lat_s.c_str(), rtt_s.c_str(),
                  fmt_age(now - w->last_seen).c_str(), labels.c_str());
         out += line;
     }
@@ -1139,7 +1163,7 @@ std::string Scheduler::worker_table() const {
 
 std::string Scheduler::job_info(const std::string& id) const {
     auto it = jobs_.find(id);
-    if (it == jobs_.end()) return "no such job: " + id;
+    if (it == jobs_.end()) return "no such job: " + id + "\n";
     const Job& j = it->second;
     int64_t now = now_ms();
     std::string out;
@@ -1163,9 +1187,11 @@ std::string Scheduler::job_info(const std::string& id) const {
     if (j.state == JobState::Queued && j.ready_ts > now)
         out += "  backoff:   ready in " + fmt_age(j.ready_ts - now) + "\n";
     if (!j.worker_id.empty()) out += "  worker:    " + j.worker_id + "\n";
+    if (!j.place_reason.empty()) out += "  placement: " + j.place_reason + "\n";
     out += "  submitted: " + fmt_age(now - j.submit_ts) + " ago\n";
     if (j.start_ts) out += "  started:   " + fmt_age(now - j.start_ts) + " ago\n";
     if (j.end_ts) out += "  finished:  " + fmt_age(j.end_ts - j.start_ts) + " runtime\n";
+    if (j.exec_us >= 0) out += "  exec time: " + fmt_latency_us(j.exec_us) + "\n";
     if (j.exit_code >= 0)
         out += "  exit:      " + std::to_string(j.exit_code) + "\n";
     if (!j.note.empty()) out += "  note:      " + j.note + "\n";
@@ -1174,11 +1200,11 @@ std::string Scheduler::job_info(const std::string& id) const {
 }
 
 std::string Scheduler::stats() const {
-    int up = 0, down = 0, dr = 0, q = 0, b = 0, r = 0, d = 0, fl = 0, cx = 0;
-    for (auto& [_, w] : workers_) {
-        if (!w.alive) down++;
-        else if (w.draining) dr++;
-        else up++;
+    int up = 0, down = 0, dr = 0, ts_up = 0, q = 0, b = 0, r = 0, d = 0, fl = 0, cx = 0;
+    for (auto& [_, wp] : workers_) {
+        if (!wp->alive) down++;
+        else if (wp->draining) dr++;
+        else { up++; if (wp->is_tailscale) ts_up++; }
     }
     for (auto& [_, j] : jobs_) {
         switch (j.state) {
@@ -1190,11 +1216,15 @@ std::string Scheduler::stats() const {
             case JobState::Cancelled: cx++; break;
         }
     }
-    char buf[192];
+    PrequalStatsSnapshot pq = prequal_.snapshot((size_t)up, now_ms());
+    char buf[384];
     snprintf(buf, sizeof(buf),
-             "workers: %d up, %d draining, %d lost | jobs: %d queued, %d blocked, "
-             "%d running, %d done, %d failed, %d cancelled\n",
-             up, dr, down, q, b, r, d, fl, cx);
+             "policy: %s (pool %zu/%zu, q_rif=%.2f, theta=%d) | "
+             "workers: %d up (%d ts), %d draining, %d lost | "
+             "jobs: %d queued, %d blocked, %d running, %d done, %d failed, %d cancelled\n",
+             policy_name(opts_.prequal.policy),
+             pq.pool_size, opts_.prequal.max_pool_size, opts_.prequal.q_rif, pq.theta_rif,
+             up, ts_up, dr, down, q, b, r, d, fl, cx);
     return buf;
 }
 
