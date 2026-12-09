@@ -664,10 +664,16 @@ std::vector<ProbeSample> Scheduler::probe_sync_batch(const std::vector<ProbeTarg
 
 // ------------------------------------------------------------------ dispatch
 
-// Move blocked jobs forward when their dependencies resolve: all deps done
-// -> queued; any dep failed/cancelled -> failed ("dep broken"). Job ids are
-// minted at submit time and deps are immutable, so dependency cycles cannot
-// be constructed.
+bool Scheduler::worker_fits(const Worker& w, const Job& j) const {
+    if (!w.alive || w.draining) return false;
+    if (w.cpus - w.used_cpus < j.cpus) return false;
+    if (w.mem_mb - w.used_mem < j.mem_mb) return false;
+    if (w.gpus - w.used_gpus < j.gpus) return false;
+    for (const auto& r : j.require)
+        if (!w.labels.count(r)) return false;
+    return true;
+}
+
 void Scheduler::promote_blocked() {
     for (auto& [_, j] : jobs_) {
         if (j.state != JobState::Blocked) continue;
@@ -701,11 +707,42 @@ void Scheduler::promote_blocked() {
     }
 }
 
-// Best fit: pick the fitting worker with the least free cpus, keeping big
-// workers free for big jobs. Jobs are tried in (prio desc, age asc) order;
-// a job that doesn't fit doesn't block smaller jobs behind it (backfill).
-void Scheduler::dispatch() {
+bool Scheduler::assign_job_locked(Job& j, Worker& w, const std::string& reason, int64_t now) {
+    Task t;
+    t.id = "t-" + std::to_string(next_task_++);
+    t.job_id = j.id;
+    t.worker_id = w.id;
+    std::string payload = join_fields({t.id, j.id, j.cwd, join_list(j.env),
+                                       join_list(j.argv), std::to_string(j.mem_mb),
+                                       j.limit ? "1" : "0"});
+    if (!send_to_worker(w, (uint8_t)Msg::Assign, payload)) {
+        kill_worker(w);
+        return false;
+    }
+    w.used_cpus += j.cpus;
+    w.used_mem += j.mem_mb;
+    w.used_gpus += j.gpus;
+    w.tasks.insert(t.id);
+    tasks_.emplace(t.id, t);
+    j.runs++;
+    j.state = JobState::Running;
+    j.start_ts = now;
+    j.ready_ts = 0;
+    j.worker_id = w.id;
+    j.task_id = t.id;
+    j.place_reason = reason;
+    journal_state(j);
+    log_line("sched", "job " + j.id + " -> " + w.id + " (run " +
+                      std::to_string(j.runs) + ", " + reason + ")");
+    auto it = subs_.find(j.id);
+    if (it != subs_.end() && !it->second.empty())
+        send_to_worker(w, (uint8_t)Msg::LogSub, t.id);
+    return true;
+}
+
+void Scheduler::dispatch_locked() {
     promote_blocked();
+    if (opts_.prequal.policy == SchedPolicy::PrequalSync) return; // handled by sync_dispatch_loop
 
     std::vector<Job*> queued;
     int64_t now = now_ms();
@@ -715,57 +752,119 @@ void Scheduler::dispatch() {
         return a->prio != b->prio ? a->prio > b->prio : a->submit_ts < b->submit_ts;
     });
 
+    bool dispatched_any = false;
     for (Job* j : queued) {
-        Worker* best = nullptr;
-        for (auto& [_, w] : workers_) {
-            int free_cpu = w.cpus - w.used_cpus;
-            if (!w.alive || w.draining || free_cpu < j->cpus ||
-                w.mem_mb - w.used_mem < j->mem_mb ||
-                w.gpus - w.used_gpus < j->gpus)
-                continue;
-            bool labels_ok = true;
-            for (const auto& r : j->require)
-                if (!w.labels.count(r)) labels_ok = false;
-            if (!labels_ok) continue;
-            if (!best || free_cpu < best->cpus - best->used_cpus) best = &w;
-        }
-        if (!best) continue;
+        std::vector<std::shared_ptr<Worker>> eligible;
+        for (auto& [_, wp] : workers_)
+            if (worker_fits(*wp, *j)) eligible.push_back(wp);
+        if (eligible.empty()) continue;
 
-        Task t;
-        t.id = "t-" + std::to_string(next_task_++);
-        t.job_id = j->id;
-        t.worker_id = best->id;
-        std::string payload = join_fields({t.id, j->id, j->cwd, join_list(j->env),
-                                           join_list(j->argv), std::to_string(j->mem_mb),
-                                           j->limit ? "1" : "0"});
-        if (!send_to_worker(*best, (uint8_t)Msg::Assign, payload)) {
-            kill_worker(*best);
-            continue;
+        Worker* chosen = nullptr;
+        std::string reason;
+
+        if (opts_.prequal.policy == SchedPolicy::BestFit) {
+            for (auto& wp : eligible) {
+                int free_cpu = wp->cpus - wp->used_cpus;
+                if (!chosen || free_cpu < chosen->cpus - chosen->used_cpus)
+                    chosen = wp.get();
+            }
+            reason = "bestfit";
+        } else if (opts_.prequal.policy == SchedPolicy::Random) {
+            std::vector<std::string> ids;
+            ids.reserve(eligible.size());
+            for (auto& wp : eligible) ids.push_back(wp->id);
+            std::string cid = prequal_.select_random(ids);
+            auto it = workers_.find(cid);
+            if (it != workers_.end()) chosen = it->second.get();
+            reason = "random";
+        } else {
+            // Async Prequal (HCL rule on active probe pool, off critical path!)
+            std::vector<std::string> ids;
+            ids.reserve(eligible.size());
+            for (auto& wp : eligible) ids.push_back(wp->id);
+            std::string cid = prequal_.select_async(ids, now, &reason);
+            auto it = workers_.find(cid);
+            if (it != workers_.end()) chosen = it->second.get();
+            reason = "prequal/" + reason;
         }
-        best->used_cpus += j->cpus;
-        best->used_mem += j->mem_mb;
-        best->used_gpus += j->gpus;
-        best->tasks.insert(t.id);
-        tasks_.emplace(t.id, t);
-        j->runs++;
-        j->state = JobState::Running;
-        j->start_ts = now;
-        j->ready_ts = 0;
-        j->worker_id = best->id;
-        j->task_id = t.id;
-        journal_state(*j);
-        log_line("sched", "job " + j->id + " -> " + best->id + " (run " +
-                          std::to_string(j->runs) + ")");
-        auto it = subs_.find(j->id);
-        if (it != subs_.end() && !it->second.empty())
-            send_to_worker(*best, (uint8_t)Msg::LogSub, t.id);
+
+        if (!chosen) continue;
+        if (assign_job_locked(*j, *chosen, reason, now))
+            dispatched_any = true;
+    }
+
+    if (dispatched_any && opts_.prequal.policy == SchedPolicy::Prequal)
+        notify_prober();
+}
+
+void Scheduler::sync_dispatch_loop() {
+    while (!stopping_) {
+        {
+            std::unique_lock<std::mutex> lk(sync_mu_);
+            sync_cv_.wait_for(lk, std::chrono::milliseconds(250),
+                              [&] { return sync_wake_ || stopping_.load(); });
+            sync_wake_ = false;
+        }
+        if (stopping_) break;
+
+        for (; !stopping_;) {
+            std::string job_id;
+            std::vector<ProbeTarget> targets;
+            std::vector<std::string> eligible_ids;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                promote_blocked();
+                int64_t now = now_ms();
+                std::vector<Job*> queued;
+                for (auto& [_, j] : jobs_)
+                    if (j.state == JobState::Queued && j.ready_ts <= now) queued.push_back(&j);
+                std::sort(queued.begin(), queued.end(), [](const Job* a, const Job* b) {
+                    return a->prio != b->prio ? a->prio > b->prio : a->submit_ts < b->submit_ts;
+                });
+                for (Job* j : queued) {
+                    std::vector<ProbeTarget> t;
+                    for (auto& [_, wp] : workers_) {
+                        if (worker_fits(*wp, *j))
+                            t.push_back(ProbeTarget{wp->id, wp->probe_host, wp->probe_port, wp});
+                    }
+                    if (!t.empty()) {
+                        job_id = j->id;
+                        targets = std::move(t);
+                        for (const auto& pt : targets) eligible_ids.push_back(pt.worker_id);
+                        break;
+                    }
+                }
+            }
+            if (job_id.empty()) break;
+
+            // Issue d sync probes outside mu_ and wait for quorum (typically d - 1).
+            auto responses = probe_sync_batch(targets, opts_.prequal.sync_d, opts_.prequal.sync_wait);
+            std::string reason;
+            std::string cid = prequal_.select_sync(responses, eligible_ids, now_ms(), &reason);
+            reason = "prequal-sync/" + reason;
+
+            std::lock_guard<std::mutex> lk(mu_);
+            auto jit = jobs_.find(job_id);
+            if (jit == jobs_.end() || jit->second.state != JobState::Queued) continue;
+            Job& j = jit->second;
+            auto wit = workers_.find(cid);
+            if (wit == workers_.end() || !worker_fits(*wit->second, j)) {
+                // Re-check any fitting worker if chosen one changed while probing.
+                wit = workers_.end();
+                for (auto it = workers_.begin(); it != workers_.end(); ++it) {
+                    if (worker_fits(*it->second, j)) { wit = it; break; }
+                }
+            }
+            if (wit == workers_.end()) break;
+            assign_job_locked(j, *wit->second, reason, now_ms());
+        }
     }
 }
 
 void Scheduler::release_task(const Task& t) {
     auto wit = workers_.find(t.worker_id);
     if (wit != workers_.end()) {
-        Worker& w = wit->second;
+        Worker& w = *wit->second;
         auto jit = jobs_.find(t.job_id);
         if (jit != jobs_.end()) {
             w.used_cpus -= jit->second.cpus;
@@ -777,7 +876,6 @@ void Scheduler::release_task(const Task& t) {
     tasks_.erase(t.id);
 }
 
-// Terminal transition: stamp, journal, tell log subscribers we're done.
 void Scheduler::finish_job(Job& j, JobState s) {
     j.state = s;
     j.end_ts = now_ms();
@@ -805,7 +903,7 @@ void Scheduler::fail_or_retry(Job& j, const std::string& note) {
 void Scheduler::on_task_result(const std::vector<std::string>& f) {
     if (f.size() < 2) return;
     auto it = tasks_.find(f[0]);
-    if (it == tasks_.end()) return; // stale result (job cancelled / resubmitted)
+    if (it == tasks_.end()) return; // stale result
     Task t = it->second;
     release_task(t);
 
@@ -815,6 +913,10 @@ void Scheduler::on_task_result(const std::vector<std::string>& f) {
     j.task_id.clear();
     j.exit_code = to_int(f[1], -1);
     if (f.size() > 2) j.output_tail = sanitize(f[2]);
+    if (f.size() > 3) j.exec_us = strtoll(f[3].c_str(), nullptr, 10);
+
+    bool is_error = (j.exit_code != 0);
+    prequal_.record_worker_outcome(t.worker_id, is_error, false);
 
     if (j.exit_code == 0) {
         finish_job(j, JobState::Done);
@@ -823,7 +925,7 @@ void Scheduler::on_task_result(const std::vector<std::string>& f) {
         fail_or_retry(j, "exit " + std::to_string(j.exit_code));
     }
     maybe_compact();
-    dispatch();
+    if (opts_.prequal.policy != SchedPolicy::PrequalSync) dispatch_locked();
 }
 
 // Worker -> scheduler log relay: forward chunks to the job's subscribers.
