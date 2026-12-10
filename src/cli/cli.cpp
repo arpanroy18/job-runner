@@ -13,19 +13,17 @@
 
 namespace jr {
 
-Addr parse_addr(const std::string& s) {
+Addr parse_addr(const std::string& s, const std::string& token_override) {
     Addr a;
     const char* env = getenv("JR_ADDR");
     std::string v = !s.empty() ? s : (env ? env : "");
-    if (v.empty()) return a;
-    auto c = v.rfind(':');
-    if (c == std::string::npos) {
-        a.host = v;
-        return a;
+    if (!v.empty()) parse_host_port(v, a.host, a.port);
+    if (!token_override.empty()) {
+        a.token = token_override;
+    } else {
+        const char* tenv = getenv("JR_TOKEN");
+        if (tenv && *tenv) a.token = tenv;
     }
-    if (c > 0) a.host = v.substr(0, c);
-    int p = atoi(v.c_str() + c + 1);
-    if (p > 0) a.port = p;
     return a;
 }
 
