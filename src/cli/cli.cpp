@@ -1,14 +1,15 @@
 #include "cli.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
-#include <chrono>
 #include <unistd.h>
 
 #include "../common/net.hpp"
 #include "../common/proto.hpp"
+#include "../common/tailscale.hpp"
 #include "../common/util.hpp"
 
 namespace jr {
@@ -27,13 +28,27 @@ Addr parse_addr(const std::string& s, const std::string& token_override) {
     return a;
 }
 
-// One request -> one reply. Prints the reply body; returns exit code.
-int cli_request(const Addr& a, uint8_t type, const std::string& payload) {
+static Conn connect_authed(const Addr& a, bool quiet = false) {
     Conn c = tcp_connect(a.host, a.port);
     if (!c) {
-        fprintf(stderr, "jr: cannot reach scheduler at %s:%d\n", a.host.c_str(), a.port);
-        return 1;
+        if (!quiet)
+            fprintf(stderr, "jr: cannot reach scheduler at %s\n",
+                    format_peer(a.host, (uint16_t)a.port).c_str());
+        return Conn{};
     }
+    std::string err;
+    if (!client_auth(c, a.token, &err)) {
+        if (!quiet)
+            fprintf(stderr, "jr: auth failed: %s\n", err.c_str());
+        return Conn{};
+    }
+    return c;
+}
+
+// One request -> one reply. Prints the reply body; returns exit code.
+int cli_request(const Addr& a, uint8_t type, const std::string& payload) {
+    Conn c = connect_authed(a);
+    if (!c) return 1;
     if (!c.send_msg(type, payload)) return 1;
     uint8_t rtype;
     std::string body;
@@ -112,7 +127,7 @@ int cli_submit(const Addr& a, std::vector<std::string> args) {
             fprintf(stderr, "jr: unknown flag %s (put it after -- if it's the command's)\n", s.c_str());
             return 2;
         } else {
-            argv.assign(args.begin() + i, args.end()); // first bare token starts the command
+            argv.assign(args.begin() + i, args.end());
             break;
         }
     }
@@ -135,7 +150,6 @@ int cli_submit(const Addr& a, std::vector<std::string> args) {
             fprintf(stderr, "jr: bad --env %s\n", v.c_str());
             return 2;
         }
-
     for (const auto& v : require)
         if (has_reserved_chars(v) || v.find('=') == std::string::npos) {
             fprintf(stderr, "jr: bad --require %s (want K=V)\n", v.c_str());
@@ -150,14 +164,9 @@ int cli_submit(const Addr& a, std::vector<std::string> args) {
     return cli_request(a, (uint8_t)Msg::Submit, payload);
 }
 
-// Stream a job's output: prints the stored tail, then (with -f) live chunks
-// relayed through the scheduler until the job terminates.
 int cli_logs(const Addr& a, const std::string& job_id, bool follow) {
-    Conn c = tcp_connect(a.host, a.port);
-    if (!c) {
-        fprintf(stderr, "jr: cannot reach scheduler at %s:%d\n", a.host.c_str(), a.port);
-        return 1;
-    }
+    Conn c = connect_authed(a);
+    if (!c) return 1;
     if (!c.send_msg((uint8_t)Msg::SubLogs, join_fields({job_id, follow ? "1" : "0"})))
         return 1;
     for (;;) {
@@ -177,18 +186,18 @@ int cli_logs(const Addr& a, const std::string& job_id, bool follow) {
     }
 }
 
-// Poll until the job reaches a terminal state; exit code mirrors the job's.
 int cli_wait(const Addr& a, const std::string& job_id) {
     for (;;) {
-        Conn c = tcp_connect(a.host, a.port);
-        if (!c) {
-            fprintf(stderr, "jr: cannot reach scheduler at %s:%d\n", a.host.c_str(), a.port);
-            return 1;
-        }
+        Conn c = connect_authed(a);
+        if (!c) return 1;
         if (!c.send_msg((uint8_t)Msg::JobState, job_id)) return 1;
         uint8_t t;
         std::string body;
         if (!c.recv_msg(t, body)) return 1;
+        if ((Msg)t == Msg::Error) {
+            fprintf(stderr, "jr: %s\n", body.c_str());
+            return 1;
+        }
         auto f = split_fields(body);
         const std::string& st = f.empty() ? body : f[0];
         if (st == "unknown") {
@@ -208,7 +217,7 @@ int cli_wait(const Addr& a, const std::string& job_id) {
 int cli_top(const Addr& a) {
     while (true) {
         auto get = [&](uint8_t t) -> std::string {
-            Conn cc = tcp_connect(a.host, a.port);
+            Conn cc = connect_authed(a, true);
             if (!cc || !cc.send_msg(t, "")) return "";
             uint8_t rt;
             std::string body;
@@ -217,7 +226,8 @@ int cli_top(const Addr& a) {
         };
         std::string stats = get((uint8_t)Msg::Stats);
         if (stats.empty()) {
-            fprintf(stderr, "jr: cannot reach scheduler at %s:%d\n", a.host.c_str(), a.port);
+            fprintf(stderr, "jr: cannot reach scheduler at %s\n",
+                    format_peer(a.host, (uint16_t)a.port).c_str());
             return 1;
         }
         fputs("\033[H\033[J", stdout);
@@ -229,6 +239,13 @@ int cli_top(const Addr& a) {
         fflush(stdout);
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
+    return 0;
+}
+
+int cli_tailscale() {
+    auto local_ips = tailscale::local_tailscale_ips();
+    auto st = tailscale::query_status(2000);
+    fputs(tailscale::format_status(st, local_ips).c_str(), stdout);
     return 0;
 }
 
