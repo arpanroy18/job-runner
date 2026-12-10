@@ -937,7 +937,6 @@ void Scheduler::on_task_result(const std::vector<std::string>& f) {
     if (opts_.prequal.policy != SchedPolicy::PrequalSync) dispatch_locked();
 }
 
-// Worker -> scheduler log relay: forward chunks to the job's subscribers.
 void Scheduler::on_log_data(const std::vector<std::string>& f) {
     if (f.size() < 2) return;
     auto it = tasks_.find(f[0]);
@@ -1228,6 +1227,93 @@ std::string Scheduler::stats() const {
     return buf;
 }
 
+std::string Scheduler::prequal_report() const {
+    size_t live = 0;
+    for (const auto& [_, wp] : workers_)
+        if (wp->alive && !wp->draining) live++;
+    int64_t now = now_ms();
+    PrequalStatsSnapshot s = prequal_.snapshot(live, now);
+    const auto& cfg = opts_.prequal;
+
+    std::string out;
+    char line[384];
+    snprintf(line, sizeof(line),
+             "policy: %s | bind: %s | tailscale-only: %s | auth: %s\n",
+             policy_name(cfg.policy), bind_ip_desc_.c_str(),
+             opts_.tailscale_only ? "yes" : "no",
+             opts_.token.empty() ? "none" : "token");
+    out += line;
+    snprintf(line, sizeof(line),
+             "params: r_probe=%.2f r_remove=%.2f q_rif=%.3f pool=%zu max_age=%lldms "
+             "delta=%.2f timeout=%dms idle=%dms net_lat=%s err_thr=%.2f\n",
+             cfg.r_probe, cfg.r_remove, cfg.q_rif, cfg.max_pool_size,
+             (long long)cfg.max_probe_age_ms, cfg.delta, cfg.probe_timeout_ms,
+             cfg.idle_probe_ms, cfg.include_net_latency ? "on" : "off",
+             cfg.error_threshold);
+    out += line;
+    if (cfg.policy == SchedPolicy::PrequalSync) {
+        snprintf(line, sizeof(line), "sync:   d=%d wait=%d\n",
+                 cfg.sync_d, cfg.sync_wait > 0 ? cfg.sync_wait : std::max(1, cfg.sync_d - 1));
+        out += line;
+    }
+    snprintf(line, sizeof(line),
+             "state:  live=%zu pool=%zu/%zu theta_rif=%d rif_samples=%zu b_reuse=%.2f\n",
+             live, s.pool_size, cfg.max_pool_size, s.theta_rif, s.rif_window_len,
+             s.expected_reuse_budget);
+    out += line;
+    snprintf(line, sizeof(line),
+             "probes: sent=%llu ok=%llu failed=%llu\n",
+             (unsigned long long)s.probes_sent,
+             (unsigned long long)s.probes_ok,
+             (unsigned long long)s.probes_failed);
+    out += line;
+    snprintf(line, sizeof(line),
+             "picks:  cold_lat=%llu hot_rif=%llu fallback=%llu sync=%llu sinkholes_avoided=%llu\n",
+             (unsigned long long)s.selections_cold_lat,
+             (unsigned long long)s.selections_hot_rif,
+             (unsigned long long)s.selections_fallback,
+             (unsigned long long)s.selections_sync,
+             (unsigned long long)s.sinkholes_avoided);
+    out += line;
+    snprintf(line, sizeof(line),
+             "evict:  overflow=%llu reuse=%llu timeout=%llu oldest=%llu worst=%llu\n",
+             (unsigned long long)s.removals_overflow,
+             (unsigned long long)s.removals_reuse,
+             (unsigned long long)s.removals_timeout,
+             (unsigned long long)s.removals_oldest,
+             (unsigned long long)s.removals_worst);
+    out += line;
+
+    out += "\nPROBE POOL:\n";
+    snprintf(line, sizeof(line),
+             "%-7s %-12s %-4s %-4s %-9s %-9s %-9s %-6s %-7s %-6s %s\n",
+             "WORKER", "NAME", "RIF", "TEMP", "SRV-LAT", "NET-RTT", "EFF-LAT",
+             "AGE", "USE/B", "ERR%", "SAMPLES");
+    out += line;
+
+    int max_rif = 0;
+    for (const auto& e : s.pool) max_rif = std::max(max_rif, e.rif);
+    for (const auto& e : s.pool) {
+        auto wit = workers_.find(e.worker_id);
+        std::string wname = wit != workers_.end() ? wit->second->name : "-";
+        bool hot = prequal_.is_hot(e.rif, s.theta_rif, max_rif);
+        int64_t eff = prequal_.effective_latency_us(e);
+        char use[16];
+        snprintf(use, sizeof(use), "%d/%d", e.reuses, e.reuse_budget);
+        snprintf(line, sizeof(line),
+                 "%-7s %-12s %-4d %-4s %-9s %-9s %-9s %-6s %-7s %5.1f%% %d\n",
+                 e.worker_id.c_str(), wname.c_str(), e.rif, hot ? "HOT" : "cold",
+                 fmt_latency_us(e.latency_us).c_str(),
+                 fmt_latency_us(e.rtt_us).c_str(),
+                 fmt_latency_us(eff).c_str(),
+                 fmt_age(now - e.recv_ts_ms).c_str(),
+                 use, e.error_rate * 100.0, e.sample_count);
+        out += line;
+    }
+    if (s.pool.empty()) out += "(pool empty)\n";
+    return out;
+}
+
 // ------------------------------------------------------------------ journal
 
 void Scheduler::journal_submit(const Job& j) {
@@ -1281,8 +1367,6 @@ void Scheduler::recover() {
             next_worker_ = strtoull(f[3].c_str(), nullptr, 10);
         }
     });
-    // Tasks in flight when the scheduler died are orphaned on the workers;
-    // requeue those jobs — stale results are ignored when they arrive.
     for (auto& [_, j] : jobs_) {
         if (j.state == JobState::Running) {
             j.state = JobState::Queued;
@@ -1290,7 +1374,6 @@ void Scheduler::recover() {
             j.task_id.clear();
             j.note = "requeued after scheduler restart";
         }
-        // Blocked state isn't journaled at submit; recompute it from deps.
         if (j.state == JobState::Queued && !j.after.empty()) {
             for (const auto& d : j.after) {
                 auto it = jobs_.find(d);
