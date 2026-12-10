@@ -23,7 +23,9 @@
 
 #include "cli/cli.hpp"
 #include "common/proto.hpp"
+#include "common/tailscale.hpp"
 #include "common/util.hpp"
+#include "sched/prequal.hpp"
 #include "sched/scheduler.hpp"
 #include "worker/worker.hpp"
 
@@ -55,19 +57,56 @@ int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
     if (args.empty()) return usage();
 
-    std::string addr_arg;
-    for (size_t i = 0; i < args.size(); i++) {
+    std::string addr_arg, token_arg, discover_tag;
+    bool discover = false;
+    // Extract global flags before the command (or anywhere for --addr/--token/--discover).
+    // Stop scanning at "--" or after submit's command starts.
+    for (size_t i = 0; i < args.size();) {
+        if (args[i] == "--") break;
         if (args[i] == "--addr" && i + 1 < args.size()) {
             addr_arg = args[i + 1];
-            args.erase(args.begin() + i, args.begin() + i + 2);
-            break;
+            args.erase(args.begin() + (ptrdiff_t)i, args.begin() + (ptrdiff_t)i + 2);
+            continue;
         }
+        if (args[i] == "--token" && i + 1 < args.size()) {
+            token_arg = args[i + 1];
+            args.erase(args.begin() + (ptrdiff_t)i, args.begin() + (ptrdiff_t)i + 2);
+            continue;
+        }
+        if (args[i] == "--discover") {
+            discover = true;
+            args.erase(args.begin() + (ptrdiff_t)i);
+            continue;
+        }
+        if (args[i] == "--discover-tag" && i + 1 < args.size()) {
+            discover_tag = args[i + 1];
+            discover = true;
+            args.erase(args.begin() + (ptrdiff_t)i, args.begin() + (ptrdiff_t)i + 2);
+            continue;
+        }
+        i++;
     }
-    Addr addr = parse_addr(addr_arg);
+
     if (args.empty()) return usage();
 
     const std::string& cmd = args[0];
     std::vector<std::string> rest(args.begin() + 1, args.end());
+
+    Addr addr = parse_addr(addr_arg, token_arg);
+
+    if (discover && cmd != "schedd" && cmd != "tailscale") {
+        tailscale::TsNode matched;
+        std::string found = tailscale::discover_scheduler(addr.port, discover_tag, 600, &matched);
+        if (found.empty()) {
+            fprintf(stderr, "jr: no reachable scheduler discovered on Tailscale port %d\n", addr.port);
+            return 1;
+        }
+        addr.host = found;
+        fprintf(stderr, "jr: discovered scheduler at %s (%s)\n",
+                found.c_str(), matched.short_name.empty() ? "-" : matched.short_name.c_str());
+    }
+
+
 
     if (cmd == "schedd") {
         int port = addr.port;
@@ -105,7 +144,9 @@ int main(int argc, char** argv) {
     if (cmd == "submit")  return cli_submit(addr, rest);
     if (cmd == "list" || cmd == "ls") return cli_request(addr, (uint8_t)Msg::ListJobs);
     if (cmd == "workers") return cli_request(addr, (uint8_t)Msg::ListWorkers);
-    if (cmd == "stats")   return cli_request(addr, (uint8_t)Msg::Stats);
+    if (cmd == "stats")     return cli_request(addr, (uint8_t)Msg::Stats);
+    if (cmd == "prequal")   return cli_request(addr, (uint8_t)Msg::PrequalStats);
+    if (cmd == "tailscale") return cli_tailscale();
     if (cmd == "top")     return cli_top(addr);
     if (cmd == "info" || cmd == "cancel") {
         if (rest.size() != 1) return usage();
