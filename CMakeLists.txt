@@ -10,15 +10,20 @@ endif()
 
 add_compile_options(-Wall -Wextra -Wpedantic)
 
-add_executable(jr
-  src/main.cpp
+add_library(jr_core STATIC
   src/common/net.cpp
   src/common/proto.cpp
+  src/common/tailscale.cpp
   src/common/util.cpp
   src/sched/journal.cpp
+  src/sched/prequal.cpp
   src/sched/scheduler.cpp
   src/worker/worker.cpp
   src/cli/cli.cpp
 )
+target_include_directories(jr_core PUBLIC src)
+target_link_libraries(jr_core PUBLIC pthread)
 
-target_link_libraries(jr PRIVATE pthread)
+add_executable(jr src/main.cpp)
+target_link_libraries(jr PRIVATE jr_core)
+
