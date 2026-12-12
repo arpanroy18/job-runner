@@ -27,3 +27,7 @@ target_link_libraries(jr_core PUBLIC pthread)
 add_executable(jr src/main.cpp)
 target_link_libraries(jr PRIVATE jr_core)
 
+enable_testing()
+add_executable(test_prequal tests/test_prequal.cpp)
+target_link_libraries(test_prequal PRIVATE jr_core)
+add_test(NAME test_prequal COMMAND test_prequal)

@@ -5,16 +5,26 @@ LDFLAGS ?= -pthread
 CORE_SRC := $(filter-out src/main.cpp, $(wildcard src/*.cpp src/*/*.cpp))
 CORE_OBJ := $(CORE_SRC:src/%.cpp=build/%.o)
 MAIN_OBJ := build/main.o
+TEST_OBJ := build/tests/test_prequal.o
 
 jr: $(CORE_OBJ) $(MAIN_OBJ)
 	$(CXX) $(CORE_OBJ) $(MAIN_OBJ) -o $@ $(LDFLAGS)
 
+test_prequal: $(CORE_OBJ) $(TEST_OBJ)
+	$(CXX) $(CORE_OBJ) $(TEST_OBJ) -o $@ $(LDFLAGS)
+
+test: test_prequal
+	./test_prequal
 
 build/%.o: src/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-clean:
-	rm -rf build jr
+build/tests/%.o: tests/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-.PHONY: clean
+clean:
+	rm -rf build jr test_prequal
+
+.PHONY: clean test
