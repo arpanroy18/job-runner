@@ -1,6 +1,7 @@
 #include "prequal.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -118,7 +119,10 @@ const char* policy_name(SchedPolicy p) {
     return "unknown";
 }
 
-bool parse_policy(const std::string& s, SchedPolicy& out) {
+bool parse_policy(const std::string& raw, SchedPolicy& out) {
+    std::string s = raw;
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
     if (s == "prequal" || s == "prequal-async" || s == "async") {
         out = SchedPolicy::Prequal;
         return true;
