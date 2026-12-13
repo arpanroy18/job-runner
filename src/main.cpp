@@ -131,7 +131,13 @@ int main(int argc, char** argv) {
                 return rest[++i];
             };
             const std::string& s = rest[i];
-            if (s == "--port") o.port = atoi(need("--port").c_str());
+            if (s == "--port") {
+                o.port = atoi(need("--port").c_str());
+                if (o.port < 1 || o.port > 65535) {
+                    fprintf(stderr, "jr: --port must be in [1, 65535]\n");
+                    return 2;
+                }
+            }
             else if (s == "--bind") o.bind_addr = need("--bind");
             else if (s == "--state-dir") o.state_dir = need("--state-dir");
             else if (s == "--tailscale") o.tailscale = true;
@@ -144,8 +150,20 @@ int main(int argc, char** argv) {
                     return 2;
                 }
             }
-            else if (s == "--prequal-r-probe") o.prequal.r_probe = atof(need("--prequal-r-probe").c_str());
-            else if (s == "--prequal-r-remove") o.prequal.r_remove = atof(need("--prequal-r-remove").c_str());
+            else if (s == "--prequal-r-probe") {
+                o.prequal.r_probe = atof(need("--prequal-r-probe").c_str());
+                if (o.prequal.r_probe < 0.0) {
+                    fprintf(stderr, "jr: --prequal-r-probe must be >= 0\n");
+                    return 2;
+                }
+            }
+            else if (s == "--prequal-r-remove") {
+                o.prequal.r_remove = atof(need("--prequal-r-remove").c_str());
+                if (o.prequal.r_remove < 0.0) {
+                    fprintf(stderr, "jr: --prequal-r-remove must be >= 0\n");
+                    return 2;
+                }
+            }
             else if (s == "--prequal-q-rif") {
                 o.prequal.q_rif = atof(need("--prequal-q-rif").c_str());
                 if (o.prequal.q_rif < 0.0 || o.prequal.q_rif > 1.0) {
@@ -158,17 +176,47 @@ int main(int argc, char** argv) {
                 if (m < 1) { fprintf(stderr, "jr: --prequal-pool-size must be >= 1\n"); return 2; }
                 o.prequal.max_pool_size = (size_t)m;
             }
-            else if (s == "--prequal-max-age-ms") o.prequal.max_probe_age_ms = strtoll(need("--prequal-max-age-ms").c_str(), nullptr, 10);
-            else if (s == "--prequal-delta") o.prequal.delta = atof(need("--prequal-delta").c_str());
-            else if (s == "--prequal-probe-timeout-ms") o.prequal.probe_timeout_ms = atoi(need("--prequal-probe-timeout-ms").c_str());
-            else if (s == "--prequal-idle-ms") o.prequal.idle_probe_ms = atoi(need("--prequal-idle-ms").c_str());
+            else if (s == "--prequal-max-age-ms") {
+                o.prequal.max_probe_age_ms = strtoll(need("--prequal-max-age-ms").c_str(), nullptr, 10);
+                if (o.prequal.max_probe_age_ms < 0) {
+                    fprintf(stderr, "jr: --prequal-max-age-ms must be >= 0\n");
+                    return 2;
+                }
+            }
+            else if (s == "--prequal-delta") {
+                o.prequal.delta = atof(need("--prequal-delta").c_str());
+                if (o.prequal.delta < 0.0) {
+                    fprintf(stderr, "jr: --prequal-delta must be >= 0\n");
+                    return 2;
+                }
+            }
+            else if (s == "--prequal-probe-timeout-ms") {
+                o.prequal.probe_timeout_ms = atoi(need("--prequal-probe-timeout-ms").c_str());
+                if (o.prequal.probe_timeout_ms < 1) {
+                    fprintf(stderr, "jr: --prequal-probe-timeout-ms must be >= 1\n");
+                    return 2;
+                }
+            }
+            else if (s == "--prequal-idle-ms") {
+                o.prequal.idle_probe_ms = atoi(need("--prequal-idle-ms").c_str());
+                if (o.prequal.idle_probe_ms < 1) {
+                    fprintf(stderr, "jr: --prequal-idle-ms must be >= 1\n");
+                    return 2;
+                }
+            }
             else if (s == "--prequal-sync-d") {
                 o.prequal.sync_d = atoi(need("--prequal-sync-d").c_str());
                 if (o.prequal.sync_d < 2) { fprintf(stderr, "jr: --prequal-sync-d must be >= 2\n"); return 2; }
             }
             else if (s == "--prequal-sync-wait") o.prequal.sync_wait = atoi(need("--prequal-sync-wait").c_str());
             else if (s == "--prequal-net-latency") o.prequal.include_net_latency = need("--prequal-net-latency") != "0";
-            else if (s == "--prequal-error-threshold") o.prequal.error_threshold = atof(need("--prequal-error-threshold").c_str());
+            else if (s == "--prequal-error-threshold") {
+                o.prequal.error_threshold = atof(need("--prequal-error-threshold").c_str());
+                if (o.prequal.error_threshold < 0.0 || o.prequal.error_threshold > 1.0) {
+                    fprintf(stderr, "jr: --prequal-error-threshold must be in [0, 1]\n");
+                    return 2;
+                }
+            }
             else return usage();
         }
         Scheduler s;
