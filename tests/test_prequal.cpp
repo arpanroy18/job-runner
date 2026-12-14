@@ -437,6 +437,20 @@ static void test_host_port_and_auth_helpers() {
     CHECK(fmt_latency_us(1500000) == "1.50s");
 }
 
+static void test_parse_policy() {
+    SchedPolicy p = SchedPolicy::Random;
+    CHECK(parse_policy("prequal", p) && p == SchedPolicy::Prequal);
+    CHECK(parse_policy("Prequal-Async", p) && p == SchedPolicy::Prequal);
+    CHECK(parse_policy("ASYNC", p) && p == SchedPolicy::Prequal);
+    CHECK(parse_policy("PreQual-Sync", p) && p == SchedPolicy::PrequalSync);
+    CHECK(parse_policy("SYNC", p) && p == SchedPolicy::PrequalSync);
+    CHECK(parse_policy("BestFit", p) && p == SchedPolicy::BestFit);
+    CHECK(parse_policy("BEST-FIT", p) && p == SchedPolicy::BestFit);
+    CHECK(parse_policy("Random", p) && p == SchedPolicy::Random);
+    CHECK(!parse_policy("", p));
+    CHECK(!parse_policy("round-robin", p));
+}
+
 int main() {
     printf("Running Prequal & Tailscale unit tests...\n");
     RUN_TEST(test_server_rif_and_median);
@@ -452,6 +466,7 @@ int main() {
     RUN_TEST(test_tailscale_cidrs);
     RUN_TEST(test_tailscale_json_parser);
     RUN_TEST(test_host_port_and_auth_helpers);
+    RUN_TEST(test_parse_policy);
     printf("All %d unit tests passed.\n", g_tests);
     return 0;
 }
