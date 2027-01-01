@@ -15,7 +15,7 @@
 #include "journal.hpp"
 #include "prequal.hpp"
 
-namespace jr {
+namespace probeq {
 
 enum class JobState { Queued, Blocked, Running, Done, Failed, Cancelled };
 const char* state_name(JobState s);
@@ -26,7 +26,7 @@ struct SchedulerOpts {
     std::string state_dir;
     bool tailscale = false;           // auto-bind tailscale IP + enrich peer metadata
     bool tailscale_only = false;      // reject peers outside Tailscale/loopback CIDRs
-    std::string token;                // optional shared secret ($JR_TOKEN)
+    std::string token;                // optional shared secret ($PROBEQ_TOKEN)
     int64_t heartbeat_timeout_ms = 10000;
     PrequalConfig prequal;
 };
@@ -198,4 +198,4 @@ private:
     void janitor_loop();
 };
 
-} // namespace jr
+} // namespace probeq

@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace jr {
+namespace probeq {
 
 struct WorkerOpts {
     std::string name;                  // default: Tailscale short name or hostname
@@ -11,7 +11,7 @@ struct WorkerOpts {
     int mem_mb = 0;                    // 0 = system total RAM
     int gpus = 0;
     std::vector<std::string> labels;   // "k=v" placement constraints
-    std::string token;                 // optional shared secret ($JR_TOKEN)
+    std::string token;                 // optional shared secret ($PROBEQ_TOKEN)
     bool tailscale = false;            // bind probe server to Tailscale IP
     bool auto_ts_labels = true;        // auto-attach ts.* labels if Tailscale present
     int probe_port = 0;                // 0 = ephemeral, -1 = control-channel only
@@ -26,4 +26,4 @@ struct WorkerOpts {
 int run_worker(const std::string& host, int port, const WorkerOpts& opts,
                const std::string& state_dir);
 
-} // namespace jr
+} // namespace probeq

@@ -7,7 +7,7 @@
 //   [u32be frame_len | u8 type | payload]
 // where frame_len = 1 + payload.size(). Max frame 64 MB.
 
-namespace jr {
+namespace probeq {
 
 struct Conn {
     int fd = -1;
@@ -51,4 +51,4 @@ bool client_auth(const Conn& c, const std::string& token, std::string* err = nul
 // Formats a sockaddr IP + port (brackets IPv6).
 std::string format_peer(const std::string& ip, uint16_t port);
 
-} // namespace jr
+} // namespace probeq

@@ -12,7 +12,7 @@
 #include "../common/proto.hpp"
 #include "../common/util.hpp"
 
-namespace jr {
+namespace probeq {
 
 static constexpr size_t kMaxJobName = 40;
 static constexpr size_t kMaxConcurrentProbes = 8;
@@ -1429,4 +1429,4 @@ void Scheduler::janitor_loop() {
     }
 }
 
-} // namespace jr
+} // namespace probeq

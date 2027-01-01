@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-namespace jr::tailscale {
+namespace probeq::tailscale {
 
 struct TsNode {
     std::string hostname;
@@ -62,7 +62,7 @@ std::vector<std::string> auto_labels(const TsNode& node);
 std::string discover_scheduler(int port, const std::string& tag_filter = {},
                                int timeout_ms = 600, TsNode* matched = nullptr);
 
-// Formats a human-readable Tailscale summary table for `jr tailscale`.
+// Formats a human-readable Tailscale summary table for `probeq tailscale`.
 std::string format_status(const TsStatus& st, const std::vector<std::string>& local_ips);
 
-} // namespace jr::tailscale
+} // namespace probeq::tailscale

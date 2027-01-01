@@ -8,7 +8,7 @@
 #include <limits>
 #include <random>
 
-namespace jr {
+namespace probeq {
 
 // ============================================================================
 // PrequalServer
@@ -680,4 +680,4 @@ PrequalStatsSnapshot PrequalClient::snapshot(size_t num_live_workers, int64_t /*
     return s;
 }
 
-} // namespace jr
+} // namespace probeq

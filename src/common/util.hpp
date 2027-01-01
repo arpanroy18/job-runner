@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string>
 
-namespace jr {
+namespace probeq {
 
 int64_t now_ms();
 int64_t now_us();
@@ -33,4 +33,4 @@ int system_total_mem_mb();
 
 void log_line(const char* component, const std::string& msg);
 
-} // namespace jr
+} // namespace probeq

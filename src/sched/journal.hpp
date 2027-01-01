@@ -9,7 +9,7 @@
 // per line; on startup it replays the file to rebuild state. Compaction
 // rewrites the file as the minimal set of records describing live state.
 
-namespace jr {
+namespace probeq {
 
 class Journal {
 public:
@@ -28,4 +28,4 @@ private:
     int lines_ = 0;
 };
 
-} // namespace jr
+} // namespace probeq

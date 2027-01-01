@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <sys/stat.h>
 
-namespace jr {
+namespace probeq {
 
 static void mkdir_p(const std::string& dir) {
     for (size_t i = 1; i < dir.size(); i++)
@@ -49,4 +49,4 @@ bool Journal::rewrite(const std::vector<std::string>& records) {
     return out_.good();
 }
 
-} // namespace jr
+} // namespace probeq

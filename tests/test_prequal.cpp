@@ -9,7 +9,7 @@
 #include "common/util.hpp"
 #include "sched/prequal.hpp"
 
-using namespace jr;
+using namespace probeq;
 
 static int g_tests = 0;
 #define CHECK(expr)                                                                 \
@@ -374,7 +374,7 @@ static void test_tailscale_json_parser() {
           "OS": "linux",
           "Relay": "sin",
           "Online": true,
-          "Tags": ["tag:jr-sched", "tag:gpu"]
+          "Tags": ["tag:probeq-sched", "tag:gpu"]
         },
         "nodekey:def": {
           "HostName": "old-box",

@@ -1,21 +1,21 @@
-// jr — a Tailscale-ready distributed job runner using Google Prequal (NSDI '24).
+// probeq — a Tailscale-ready distributed job runner using Google Prequal (NSDI '24).
 //
-//   jr schedd      run the scheduler (accepts workers + cli)
-//   jr worker      run a worker agent (with Prequal load-signal module)
-//   jr submit      submit a job (deps, labels, limits, retries)
-//   jr list        list jobs
-//   jr info <job>  job detail + placement reason + output tail
-//   jr logs <job>  captured output tail (-f streams live)
-//   jr wait <job>  block until the job terminates
-//   jr cancel <job>
-//   jr workers     list workers (incl. Tailscale peer, RIF, latency, RTT)
-//   jr drain <w>   pause/resume new assignments on a worker
-//   jr stats       one-line status
-//   jr prequal     inspect Prequal probe pool, parameters, and selection stats
-//   jr tailscale   inspect local Tailscale status, IPs, and tailnet peers
-//   jr top         live dashboard
+//   probeq schedd      run the scheduler (accepts workers + cli)
+//   probeq worker      run a worker agent (with Prequal load-signal module)
+//   probeq submit      submit a job (deps, labels, limits, retries)
+//   probeq list        list jobs
+//   probeq info <job>  job detail + placement reason + output tail
+//   probeq logs <job>  captured output tail (-f streams live)
+//   probeq wait <job>  block until the job terminates
+//   probeq cancel <job>
+//   probeq workers     list workers (incl. Tailscale peer, RIF, latency, RTT)
+//   probeq drain <w>   pause/resume new assignments on a worker
+//   probeq stats       one-line status
+//   probeq prequal     inspect Prequal probe pool, parameters, and selection stats
+//   probeq tailscale   inspect local Tailscale status, IPs, and tailnet peers
+//   probeq top         live dashboard
 //
-// Global: --addr host:port (or $JR_ADDR), --token SECRET (or $JR_TOKEN),
+// Global: --addr host:port (or $PROBEQ_ADDR), --token SECRET (or $PROBEQ_TOKEN),
 //         --discover [--discover-tag TAG] (auto-discover scheduler on Tailscale).
 
 #include <cstdio>
@@ -32,18 +32,18 @@
 #include "sched/scheduler.hpp"
 #include "worker/worker.hpp"
 
-using namespace jr;
+using namespace probeq;
 
 static std::string state_dir() {
-    const char* env = getenv("JR_STATE");
+    const char* env = getenv("PROBEQ_STATE");
     if (env && *env) return env;
     const char* home = getenv("HOME");
-    return std::string(home ? home : ".") + "/.jr";
+    return std::string(home ? home : ".") + "/.probeq";
 }
 
 static int usage() {
     fputs(
-        "usage: jr [global opts] <command> [args]\n"
+        "usage: probeq [global opts] <command> [args]\n"
         "  schedd [--port N] [--bind ADDR|tailscale] [--state-dir DIR]\n"
         "         [--tailscale] [--tailscale-only] [--heartbeat-timeout MS]\n"
         "         [--policy prequal|prequal-sync|bestfit|random]\n"
@@ -55,12 +55,12 @@ static int usage() {
         "  worker [--cpus N] [--mem V] [--gpus N] [--name S] [--label K=V]...\n"
         "         [--tailscale] [--probe-port N|-1] [--probe-host H]\n"
         "         [--heartbeat-ms N] [--no-reconnect] [--no-ts-labels]\n"
-        "  submit [opts] <cmd> [args...]           (see jr submit -h)\n"
+        "  submit [opts] <cmd> [args...]           (see probeq submit -h)\n"
         "  list | workers | stats | prequal | tailscale | top\n"
         "  info <job> | logs <job> [-f] | wait <job> | cancel <job>\n"
         "  drain <worker> | undrain <worker>       pause/resume new assignments\n"
-        "  global: --addr host:port (or $JR_ADDR, default 127.0.0.1:7890)\n"
-        "          --token SECRET (or $JR_TOKEN)\n"
+        "  global: --addr host:port (or $PROBEQ_ADDR, default 127.0.0.1:7890)\n"
+        "          --token SECRET (or $PROBEQ_TOKEN)\n"
         "          --discover [--discover-tag TAG]  find scheduler over Tailscale\n",
         stderr);
     return 2;
@@ -111,11 +111,11 @@ int main(int argc, char** argv) {
         tailscale::TsNode matched;
         std::string found = tailscale::discover_scheduler(addr.port, discover_tag, 600, &matched);
         if (found.empty()) {
-            fprintf(stderr, "jr: no reachable scheduler discovered on Tailscale port %d\n", addr.port);
+            fprintf(stderr, "probeq: no reachable scheduler discovered on Tailscale port %d\n", addr.port);
             return 1;
         }
         addr.host = found;
-        fprintf(stderr, "jr: discovered scheduler at %s (%s)\n",
+        fprintf(stderr, "probeq: discovered scheduler at %s (%s)\n",
                 found.c_str(), matched.short_name.empty() ? "-" : matched.short_name.c_str());
     }
 
@@ -127,14 +127,14 @@ int main(int argc, char** argv) {
 
         for (size_t i = 0; i < rest.size(); i++) {
             auto need = [&](const char* f) -> std::string {
-                if (i + 1 >= rest.size()) { fprintf(stderr, "jr: %s needs a value\n", f); exit(2); }
+                if (i + 1 >= rest.size()) { fprintf(stderr, "probeq: %s needs a value\n", f); exit(2); }
                 return rest[++i];
             };
             const std::string& s = rest[i];
             if (s == "--port") {
                 o.port = atoi(need("--port").c_str());
                 if (o.port < 1 || o.port > 65535) {
-                    fprintf(stderr, "jr: --port must be in [1, 65535]\n");
+                    fprintf(stderr, "probeq: --port must be in [1, 65535]\n");
                     return 2;
                 }
             }
@@ -146,74 +146,74 @@ int main(int argc, char** argv) {
             else if (s == "--policy") {
                 std::string p = need("--policy");
                 if (!parse_policy(p, o.prequal.policy)) {
-                    fprintf(stderr, "jr: unknown policy '%s' (want prequal|prequal-sync|bestfit|random)\n", p.c_str());
+                    fprintf(stderr, "probeq: unknown policy '%s' (want prequal|prequal-sync|bestfit|random)\n", p.c_str());
                     return 2;
                 }
             }
             else if (s == "--prequal-r-probe") {
                 o.prequal.r_probe = atof(need("--prequal-r-probe").c_str());
                 if (o.prequal.r_probe < 0.0) {
-                    fprintf(stderr, "jr: --prequal-r-probe must be >= 0\n");
+                    fprintf(stderr, "probeq: --prequal-r-probe must be >= 0\n");
                     return 2;
                 }
             }
             else if (s == "--prequal-r-remove") {
                 o.prequal.r_remove = atof(need("--prequal-r-remove").c_str());
                 if (o.prequal.r_remove < 0.0) {
-                    fprintf(stderr, "jr: --prequal-r-remove must be >= 0\n");
+                    fprintf(stderr, "probeq: --prequal-r-remove must be >= 0\n");
                     return 2;
                 }
             }
             else if (s == "--prequal-q-rif") {
                 o.prequal.q_rif = atof(need("--prequal-q-rif").c_str());
                 if (o.prequal.q_rif < 0.0 || o.prequal.q_rif > 1.0) {
-                    fprintf(stderr, "jr: --prequal-q-rif must be in [0, 1]\n");
+                    fprintf(stderr, "probeq: --prequal-q-rif must be in [0, 1]\n");
                     return 2;
                 }
             }
             else if (s == "--prequal-pool-size") {
                 int m = atoi(need("--prequal-pool-size").c_str());
-                if (m < 1) { fprintf(stderr, "jr: --prequal-pool-size must be >= 1\n"); return 2; }
+                if (m < 1) { fprintf(stderr, "probeq: --prequal-pool-size must be >= 1\n"); return 2; }
                 o.prequal.max_pool_size = (size_t)m;
             }
             else if (s == "--prequal-max-age-ms") {
                 o.prequal.max_probe_age_ms = strtoll(need("--prequal-max-age-ms").c_str(), nullptr, 10);
                 if (o.prequal.max_probe_age_ms < 0) {
-                    fprintf(stderr, "jr: --prequal-max-age-ms must be >= 0\n");
+                    fprintf(stderr, "probeq: --prequal-max-age-ms must be >= 0\n");
                     return 2;
                 }
             }
             else if (s == "--prequal-delta") {
                 o.prequal.delta = atof(need("--prequal-delta").c_str());
                 if (o.prequal.delta < 0.0) {
-                    fprintf(stderr, "jr: --prequal-delta must be >= 0\n");
+                    fprintf(stderr, "probeq: --prequal-delta must be >= 0\n");
                     return 2;
                 }
             }
             else if (s == "--prequal-probe-timeout-ms") {
                 o.prequal.probe_timeout_ms = atoi(need("--prequal-probe-timeout-ms").c_str());
                 if (o.prequal.probe_timeout_ms < 1) {
-                    fprintf(stderr, "jr: --prequal-probe-timeout-ms must be >= 1\n");
+                    fprintf(stderr, "probeq: --prequal-probe-timeout-ms must be >= 1\n");
                     return 2;
                 }
             }
             else if (s == "--prequal-idle-ms") {
                 o.prequal.idle_probe_ms = atoi(need("--prequal-idle-ms").c_str());
                 if (o.prequal.idle_probe_ms < 1) {
-                    fprintf(stderr, "jr: --prequal-idle-ms must be >= 1\n");
+                    fprintf(stderr, "probeq: --prequal-idle-ms must be >= 1\n");
                     return 2;
                 }
             }
             else if (s == "--prequal-sync-d") {
                 o.prequal.sync_d = atoi(need("--prequal-sync-d").c_str());
-                if (o.prequal.sync_d < 2) { fprintf(stderr, "jr: --prequal-sync-d must be >= 2\n"); return 2; }
+                if (o.prequal.sync_d < 2) { fprintf(stderr, "probeq: --prequal-sync-d must be >= 2\n"); return 2; }
             }
             else if (s == "--prequal-sync-wait") o.prequal.sync_wait = atoi(need("--prequal-sync-wait").c_str());
             else if (s == "--prequal-net-latency") o.prequal.include_net_latency = need("--prequal-net-latency") != "0";
             else if (s == "--prequal-error-threshold") {
                 o.prequal.error_threshold = atof(need("--prequal-error-threshold").c_str());
                 if (o.prequal.error_threshold < 0.0 || o.prequal.error_threshold > 1.0) {
-                    fprintf(stderr, "jr: --prequal-error-threshold must be in [0, 1]\n");
+                    fprintf(stderr, "probeq: --prequal-error-threshold must be in [0, 1]\n");
                     return 2;
                 }
             }
@@ -228,14 +228,14 @@ int main(int argc, char** argv) {
         o.token = addr.token;
         for (size_t i = 0; i < rest.size(); i++) {
             auto need = [&](const char* f) -> std::string {
-                if (i + 1 >= rest.size()) { fprintf(stderr, "jr: %s needs a value\n", f); exit(2); }
+                if (i + 1 >= rest.size()) { fprintf(stderr, "probeq: %s needs a value\n", f); exit(2); }
                 return rest[++i];
             };
             const std::string& s = rest[i];
             if (s == "--cpus") o.cpus = atoi(need("--cpus").c_str());
             else if (s == "--mem" || s == "--memory") {
                 o.mem_mb = parse_mem_mb(need("--mem"));
-                if (o.mem_mb < 0) { fprintf(stderr, "jr: bad --mem\n"); return 2; }
+                if (o.mem_mb < 0) { fprintf(stderr, "probeq: bad --mem\n"); return 2; }
             }
             else if (s == "--gpus") o.gpus = atoi(need("--gpus").c_str());
             else if (s == "--gpu") o.gpus = 1;

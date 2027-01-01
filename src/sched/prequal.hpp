@@ -10,7 +10,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace jr {
+namespace probeq {
 
 // ============================================================================
 // Server-side (worker) Prequal load signal module (NSDI '24, §4 "Load signals")
@@ -233,7 +233,7 @@ public:
     // Purges stale probes exceeding max_probe_age_ms.
     void purge_stale(int64_t now_ms_val);
 
-    // Returns a consistent snapshot for `jr workers`, `jr stats`, and `jr prequal`.
+    // Returns a consistent snapshot for `probeq workers`, `probeq stats`, and `probeq prequal`.
     PrequalStatsSnapshot snapshot(size_t num_live_workers, int64_t now_ms_val) const;
 
     // Checks if a probe entry is currently considered hot at the given theta.
@@ -302,4 +302,4 @@ private:
     uint64_t removals_worst_ = 0;
 };
 
-} // namespace jr
+} // namespace probeq

@@ -13,7 +13,7 @@
 #include <sys/sysinfo.h>
 #endif
 
-namespace jr {
+namespace probeq {
 
 int64_t now_ms() {
     using namespace std::chrono;
@@ -153,4 +153,4 @@ void log_line(const char* component, const std::string& msg) {
     fprintf(stderr, "%s.%03d %-5s %s\n", ts, (int)(t % 1000), component, msg.c_str());
 }
 
-} // namespace jr
+} // namespace probeq

@@ -9,7 +9,7 @@
 // RS ('\x1e'). Field values must not contain either byte (checked at
 // submit time; worker scrubs them from captured output).
 
-namespace jr {
+namespace probeq {
 
 enum class Msg : uint8_t {
     // optional auth handshake preamble (first frame when token is configured)
@@ -58,4 +58,4 @@ std::vector<std::string> split_list(const std::string& s);
 
 std::string sanitize(std::string s); // replaces FS/RS with spaces
 
-} // namespace jr
+} // namespace probeq

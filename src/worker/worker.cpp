@@ -25,7 +25,7 @@
 #include "../common/util.hpp"
 #include "../sched/prequal.hpp"
 
-namespace jr {
+namespace probeq {
 
 static constexpr size_t kTailBytes = 48 << 10;
 
@@ -464,4 +464,4 @@ int run_worker(const std::string& host, int port, const WorkerOpts& opts,
     return ever_registered ? 0 : 1;
 }
 
-} // namespace jr
+} // namespace probeq

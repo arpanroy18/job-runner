@@ -21,7 +21,7 @@
 #include "net.hpp"
 #include "util.hpp"
 
-namespace jr::tailscale {
+namespace probeq::tailscale {
 
 // ------------------------------------------------------------ CIDR helpers
 
@@ -551,4 +551,4 @@ std::string format_status(const TsStatus& st, const std::vector<std::string>& lo
     return out;
 }
 
-} // namespace jr::tailscale
+} // namespace probeq::tailscale

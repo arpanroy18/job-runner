@@ -21,7 +21,7 @@
 #define MSG_NOSIGNAL 0
 #endif
 
-namespace jr {
+namespace probeq {
 
 static constexpr uint32_t kMaxFrame = 64 << 20;
 
@@ -363,4 +363,4 @@ bool client_auth(const Conn& c, const std::string& token, std::string* err) {
     return false;
 }
 
-} // namespace jr
+} // namespace probeq

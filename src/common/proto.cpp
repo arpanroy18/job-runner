@@ -1,6 +1,6 @@
 #include "proto.hpp"
 
-namespace jr {
+namespace probeq {
 
 static constexpr char FS = '\x1f';
 static constexpr char RS = '\x1e';
@@ -44,4 +44,4 @@ std::string sanitize(std::string s) {
     return s;
 }
 
-} // namespace jr
+} // namespace probeq

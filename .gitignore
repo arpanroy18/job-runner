@@ -1,4 +1,4 @@
 build/
-jr
+probeq
 test_prequal
 *.o
